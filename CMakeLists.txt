@@ -79,53 +79,21 @@ endif()
 
 
 
-# read_metadata executable (JSON metadata reader example)
-add_executable(run_sequence run_sequence.cpp LLMEngine.cpp experiment_utils.cpp)
 
-# Add vendor/nlohmann directory for json.hpp
-target_include_directories(run_sequence PRIVATE ${LLAMA_CPP_DIR}/vendor/nlohmann)
-
-target_link_libraries(run_sequence 
-    ${LLAMA_CPP_DIR}/build/common/libcommon.a
-    ${LLAMA_CPP_DIR}/build/bin/libllama.so
-    ${LLAMA_CPP_DIR}/build/bin/libggml.so
-    ${LLAMA_CPP_DIR}/build/bin/libggml-base.so
-    curl
-    pthread
-    m
-    dl
-)
-
-# RPATH 설정
-set_target_properties(run_sequence PROPERTIES
-    BUILD_RPATH "${LLAMA_CPP_DIR}/build/bin"
-    INSTALL_RPATH "${LLAMA_CPP_DIR}/build/bin"
-)
-
-# CPU 최적화
-target_compile_options(run_sequence PRIVATE -O3 -march=native)
-
-# OpenMP (선택)
-find_package(OpenMP)
-if(OpenMP_CXX_FOUND)
-    target_link_libraries(run_sequence OpenMP::OpenMP_CXX)
-endif()
-
-
-
-# run_sequence_distributed executable (multi-threaded context processing)
-add_executable(run_sequence_distributed 
-    run_sequence_distributed.cpp 
-    distributed_utils.cpp
-    context_queue_manager.cpp 
-    LLMEngine.cpp 
+# agent_main executable (agent-based distributed processing)
+add_executable(agent_main
+    agent_main.cpp
+    senderAgent.cpp
+    receiverAgent.cpp
+    context_queue_manager.cpp
+    LLMEngine.cpp
     experiment_utils.cpp
 )
 
 # Add vendor/nlohmann directory for json.hpp
-target_include_directories(run_sequence_distributed PRIVATE ${LLAMA_CPP_DIR}/vendor/nlohmann)
+target_include_directories(agent_main PRIVATE ${LLAMA_CPP_DIR}/vendor/nlohmann)
 
-target_link_libraries(run_sequence_distributed 
+target_link_libraries(agent_main
     ${LLAMA_CPP_DIR}/build/common/libcommon.a
     ${LLAMA_CPP_DIR}/build/bin/libllama.so
     ${LLAMA_CPP_DIR}/build/bin/libggml.so
@@ -137,16 +105,16 @@ target_link_libraries(run_sequence_distributed
 )
 
 # RPATH 설정
-set_target_properties(run_sequence_distributed PROPERTIES
+set_target_properties(agent_main PROPERTIES
     BUILD_RPATH "${LLAMA_CPP_DIR}/build/bin"
     INSTALL_RPATH "${LLAMA_CPP_DIR}/build/bin"
 )
 
 # CPU 최적화
-target_compile_options(run_sequence_distributed PRIVATE -O3 -march=native)
+target_compile_options(agent_main PRIVATE -O3 -march=native)
 
 # OpenMP (선택)
 find_package(OpenMP)
 if(OpenMP_CXX_FOUND)
-    target_link_libraries(run_sequence_distributed OpenMP::OpenMP_CXX)
+    target_link_libraries(agent_main OpenMP::OpenMP_CXX)
 endif()

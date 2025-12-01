@@ -109,6 +109,12 @@ int main(int argc, char ** argv) {
         std::filesystem::path p(context_path);
         std::string filename = p.stem().string();
         std::filesystem::path kvcache_path = kvcache_dir / (filename + ".bin");
+
+        // if kvcache file already exists, delete
+        if (std::filesystem::exists(kvcache_path)) {
+            std::filesystem::remove(kvcache_path);
+            fprintf(stderr, "Deleted existing KV cache file: %s\n", kvcache_path.string().c_str());
+        }
         
         fprintf(stderr, "\n=== Processing file %zu/%zu ===\n", i + 1, context_paths.size());
         fprintf(stderr, "Context file: %s\n", context_path.c_str());
