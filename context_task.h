@@ -5,13 +5,16 @@
 #include <atomic>
 #include <vector>
 
-// Request structure sent from ReceiverAgent to SenderAgent
-struct ContextRequest {
+// Simplified request: Receiver → Sender (only context file path)
+struct SimpleContextRequest {
     int context_id;
-    std::string query_file;      // Query file path (relative to base_dir)
-    std::string context_file;    // Context file path for raw mode
-    std::string kvcache_file;    // KVCache file path for kvcache mode
-    int decoding_length;
+    std::string context_file_path;  // Path to context or kvcache file
+};
+
+// Simplified response: Sender → Receiver (only file buffer)
+struct SimpleContextResponse {
+    int context_id;
+    std::vector<uint8_t> context_buffer;  // File contents
 };
 
 struct ContextTask {
@@ -31,8 +34,12 @@ struct ContextTask {
     std::atomic<Status> status;
     std::string response;  // decode 결과 저장
     
+    double arrival_time_ms;       // Time when context arrived (ms from request start)
+    double compute_complete_time_ms;  // Time when compute finished (ms from request start)
+    
     ContextTask(int id, int decode_len) 
-        : context_id(id), decoding_length(decode_len), status(PENDING) {}
+        : context_id(id), decoding_length(decode_len), status(PENDING),
+          arrival_time_ms(-1.0), compute_complete_time_ms(-1.0) {}
 };
 
 #endif // CONTEXT_TASK_H

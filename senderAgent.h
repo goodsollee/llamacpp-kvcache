@@ -9,15 +9,15 @@
 #include <atomic>
 #include "context_task.h"
 
-class CommunicationLink; // Forward declaration
+class SocketServer; // Forward declaration
 
 class SenderAgent {
 public:
-    SenderAgent(const std::string& base_dir, const std::string& mode);
+    SenderAgent(const std::string& base_dir);
     ~SenderAgent();
     
-    // CommunicationLink 설정
-    void set_comm_link(CommunicationLink* comm_link);
+    // SocketServer 설정
+    void set_socket_server(SocketServer* socket_server);
     
     // Update base directory for next iteration
     void update_base_dir(const std::string& base_dir);
@@ -34,7 +34,7 @@ public:
 private:
     std::string base_dir_;  // Base directory for file loading
     std::string mode_;
-    CommunicationLink* comm_link_;
+    SocketServer* socket_server_;
     
     std::atomic<bool> shutdown_flag_;
     
@@ -43,8 +43,8 @@ private:
     // 요청 처리 루프
     void listener_loop();
     
-    // Context 파일 로드 (ContextRequest 기반)
-    std::shared_ptr<ContextTask> load_context(const ContextRequest& request);
+    // 파일을 buffer로 읽기
+    std::vector<uint8_t> read_file_to_buffer(const std::string& file_path);
 };
 
 #endif // SENDER_AGENT_H

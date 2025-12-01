@@ -1,15 +1,15 @@
 #include "senderAgent.h"
-#include "communication_link.h"
-#include "experiment_utils.h"
+#include "socket_communication.h"
+#include "message_serializer.h"
+#include "utils.h"
 #include <fstream>
 #include <iostream>
 #include <random>
 #include <chrono>
 
-SenderAgent::SenderAgent(const std::string& base_dir, const std::string& mode)
+SenderAgent::SenderAgent(const std::string& base_dir)
     : base_dir_(base_dir)
-    , mode_(mode)
-    , comm_link_(nullptr)
+    , socket_server_(nullptr)
     , shutdown_flag_(false)
 {
     std::cout << "[SenderAgent] Initialized with base_dir: " << base_dir_ << std::endl;
@@ -29,8 +29,8 @@ void SenderAgent::reset() {
     // All state managed by CommunicationLink
 }
 
-void SenderAgent::set_comm_link(CommunicationLink* comm_link) {
-    comm_link_ = comm_link;
+void SenderAgent::set_socket_server(SocketServer* socket_server) {
+    socket_server_ = socket_server;
 }
 
 void SenderAgent::start() {
@@ -52,70 +52,83 @@ void SenderAgent::shutdown() {
 
 void SenderAgent::listener_loop() {
     while (!shutdown_flag_) {
-        // Receive request from receiver via communication link
-        auto request_opt = comm_link_->receive_request_from_receiver();
+        // Receive request from receiver via socket
+        auto message_opt = socket_server_->receive_message(1000);  // 1 second timeout
         
-        if (!request_opt.has_value()) {
-            // Shutdown signal
-            std::cout << "[SenderAgent] Listener loop exiting" << std::endl;
-            break;
+        if (!message_opt.has_value()) {
+            // Timeout or error - check shutdown flag
+            if (shutdown_flag_) {
+                std::cout << "[SenderAgent] Listener loop exiting" << std::endl;
+                break;
+            }
+            // Check if connection is lost
+            if (!socket_server_->is_connected()) {
+                std::cout << "[SenderAgent] Connection lost, exiting listener loop" << std::endl;
+                break;
+            }
+            continue;  // Timeout, retry
         }
         
-        ContextRequest request = request_opt.value();
-        std::cout << "[SenderAgent] Received request for context " << request.context_id << std::endl;
+        // Deserialize request
+        SimpleContextRequest request;
+        try {
+            request = MessageSerializer::deserialize_request(message_opt.value());
+        } catch (const std::exception& e) {
+            std::cerr << "[SenderAgent] Failed to deserialize request: " << e.what() << std::endl;
+            continue;
+        }
         
-        // Load context from files
-        auto task = load_context(request);
-        if (task && comm_link_) {
-            // Calculate total bytes sent
-            size_t total_bytes = task->query_content.size() + 
-                                task->context_content.size() + 
-                                task->kvcache_buffer.size();
+        std::cout << "[SenderAgent] Received request for context " << request.context_id 
+                  << " (file: " << request.context_file_path << ")" << std::endl;
+        
+        // Read file to buffer
+        std::string file_path = base_dir_ + "/" + request.context_file_path;
+        std::vector<uint8_t> buffer = read_file_to_buffer(file_path);
+        
+        if (!buffer.empty() && socket_server_) {
+            // Send response to receiver via socket
+            SimpleContextResponse response;
+            response.context_id = request.context_id;
+            response.context_buffer = std::move(buffer);
             
-            // Send task to receiver via communication link (with network delay)
-            comm_link_->send_task_to_receiver(task);
-            std::cout << "[SenderAgent] Sent context " << request.context_id
-                      << " to receiver (size: " << total_bytes << " bytes)" << std::endl;
+            // Serialize and send
+            std::vector<uint8_t> response_msg = MessageSerializer::serialize_response(response);
+            if (socket_server_->send_message(response_msg)) {
+                std::cout << "[SenderAgent] Sent context " << request.context_id
+                          << " to receiver (size: " << response.context_buffer.size() << " bytes)" << std::endl;
+            } else {
+                std::cerr << "[SenderAgent] Failed to send response for context " << request.context_id << std::endl;
+                // Connection lost, exit loop
+                std::cout << "[SenderAgent] Connection lost, exiting listener loop" << std::endl;
+                break;
+            }
+        } else {
+            std::cerr << "[SenderAgent] Failed to read file: " << file_path << std::endl;
         }
     }
     
     std::cout << "[SenderAgent] Listener loop exited" << std::endl;
 }
 
-std::shared_ptr<ContextTask> SenderAgent::load_context(const ContextRequest& request) {
-    auto task = std::make_shared<ContextTask>(request.context_id, request.decoding_length);
-    
-    // Load query file
-    std::string query_file = base_dir_ + "/" + request.query_file;
-    task->query_content = read_text(query_file);
-    
-    if (mode_ == "kvcache") {
-        // Load kvcache file into buffer
-        std::string kvcache_file = base_dir_ + "/" + request.kvcache_file;
-        FILE* fp = fopen(kvcache_file.c_str(), "rb");
-        if (!fp) {
-            fprintf(stderr, "[SenderAgent] Error: failed to open kvcache file %s\n", kvcache_file.c_str());
-            return nullptr;
-        }
-        fseek(fp, 0, SEEK_END);
-        size_t file_size = ftell(fp);
-        fseek(fp, 0, SEEK_SET);
-        task->kvcache_buffer.resize(file_size);
-        size_t read_size = fread(task->kvcache_buffer.data(), 1, file_size, fp);
-        fclose(fp);
-        
-        if (read_size != file_size) {
-            fprintf(stderr, "[SenderAgent] Error: failed to read kvcache file completely\n");
-            return nullptr;
-        }
-        task->context_content = "";  // No context content in kvcache mode
-    } else {
-        // Raw mode: load context text file
-        std::string context_file = base_dir_ + "/" + request.context_file;
-        task->context_content = read_text(context_file);
-        task->kvcache_buffer.clear();  // No kvcache in raw mode
+std::vector<uint8_t> SenderAgent::read_file_to_buffer(const std::string& file_path) {
+    FILE* fp = fopen(file_path.c_str(), "rb");
+    if (!fp) {
+        fprintf(stderr, "[SenderAgent] Error: failed to open file %s\n", file_path.c_str());
+        return {};
     }
     
-    task->status = ContextTask::READY;
-    return task;
+    fseek(fp, 0, SEEK_END);
+    size_t file_size = ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+    
+    std::vector<uint8_t> buffer(file_size);
+    size_t read_size = fread(buffer.data(), 1, file_size, fp);
+    fclose(fp);
+    
+    if (read_size != file_size) {
+        fprintf(stderr, "[SenderAgent] Error: failed to read file completely: %s\n", file_path.c_str());
+        return {};
+    }
+    
+    return buffer;
 }

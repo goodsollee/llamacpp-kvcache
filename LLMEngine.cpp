@@ -10,7 +10,8 @@ LLMEngine::LLMEngine()
       ctx_(nullptr),
       model_ptr_(nullptr),
       ctx_ptr_(nullptr),
-      n_past_(0) {
+      n_past_(0),
+      verbose_(true) {
 }
 
 LLMEngine::~LLMEngine() {
@@ -50,7 +51,7 @@ bool LLMEngine::save_kvcache(const std::string & prompt, const std::string & out
     auto tokens = common_tokenize(ctx_, prompt, true);
     auto tokenize_end = std::chrono::high_resolution_clock::now();
     auto tokenize_time = std::chrono::duration_cast<std::chrono::microseconds>(tokenize_end - tokenize_start).count();
-    fprintf(stderr, "[LLMEngine] ⏱️  Tokenization: %.2f ms (%zu tokens)\n", tokenize_time / 1000.0, tokens.size());
+    if(verbose_) fprintf(stderr, "[LLMEngine] ⏱️  Tokenization: %.2f ms (%zu tokens)\n", tokenize_time / 1000.0, tokens.size());
     
     // prepare the batch
     llama_batch batch = llama_batch_init(tokens.size(), 0, 1);
@@ -69,7 +70,7 @@ bool LLMEngine::save_kvcache(const std::string & prompt, const std::string & out
     }
     auto prefill_end = std::chrono::high_resolution_clock::now();
     auto prefill_time = std::chrono::duration_cast<std::chrono::microseconds>(prefill_end - prefill_start).count();
-    fprintf(stderr, "[LLMEngine] ⏱️  Prefill (%ld tokens): %.2f ms (%.2f tokens/sec)\n", 
+    if(verbose_)fprintf(stderr, "[LLMEngine] ⏱️  Prefill (%ld tokens): %.2f ms (%.2f tokens/sec)\n", 
             tokens.size(),
             prefill_time / 1000.0, 
             tokens.size() * 1000000.0 / prefill_time);
@@ -141,7 +142,7 @@ bool LLMEngine::load_kvcache_from_file(const std::string & state_path) {
     }
     
     // load state from file
-    fprintf(stderr, "[LLMEngine] Loading state from %s...\n", state_path.c_str());
+    // if (verbose_) fprintf(stderr, "[LLMEngine] Loading state from %s...\n", state_path.c_str());
     std::vector<uint8_t> state_data;
     FILE *fp_read = fopen(state_path.c_str(), "rb");
     if (!fp_read) {
@@ -173,12 +174,16 @@ bool LLMEngine::load_kvcache_from_buffer(const std::vector<uint8_t> & state_data
         return false;
     }
     
+    auto restore_start = std::chrono::high_resolution_clock::now();
     const size_t restored = llama_state_set_data(ctx_, state_data.data(), state_data.size());
+    auto restore_end = std::chrono::high_resolution_clock::now();
+    auto restore_time = std::chrono::duration_cast<std::chrono::microseconds>(restore_end - restore_start).count();
+    
     if (restored != state_data.size()) {
         fprintf(stderr, "[LLMEngine] Error: failed to restore state (buffer %zu, restored %zd)\n", state_data.size(), restored);
         return false;
     }
-    fprintf(stderr, "[LLMEngine] State restored from buffer: %zd bytes\n", restored);
+    if(verbose_) fprintf(stderr, "[LLMEngine] ⏱️  KV cache restore: %.2f ms (%zd bytes)\n", restore_time / 1000.0, restored);
     
     return true;
 }
@@ -246,7 +251,7 @@ std::string LLMEngine::decode(const std::string & prompt, int n_predict, uint32_
     }
     auto prefill_end = std::chrono::high_resolution_clock::now();
     auto prefill_time = std::chrono::duration_cast<std::chrono::microseconds>(prefill_end - prefill_start).count();
-    fprintf(stderr, "[LLMEngine] ⏱️  Prefill (%zu tokens): %.2f ms (%.2f tokens/sec)\n",
+    if(verbose_) fprintf(stderr, "[LLMEngine] ⏱️  Prefill (%zu tokens): %.2f ms (%.2f tokens/sec)\n",
             tokens.size(),
             prefill_time / 1000.0,
             tokens.size() * 1000000.0 / prefill_time);
@@ -296,7 +301,7 @@ std::string LLMEngine::decode(const std::string & prompt, int n_predict, uint32_
     
     auto decode_total_end = std::chrono::high_resolution_clock::now();
     auto decode_total_time = std::chrono::duration_cast<std::chrono::microseconds>(decode_total_end - decode_start).count();
-    fprintf(stderr, "[LLMEngine] ⏱️  Total decode time: %.2f ms (%.2f tokens/sec)\n",
+    if(verbose_) fprintf(stderr, "[LLMEngine] ⏱️  Total decode time: %.2f ms (%.2f tokens/sec)\n",
             decode_total_time / 1000.0,
             n_predict * 1000000.0 / decode_total_time);
     

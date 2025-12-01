@@ -33,6 +33,9 @@ public:
     
     // KV 캐시 및 컨텍스트 상태 초기화 (독립적인 처리를 위해)
     void clear_state();
+    
+    // Set verbose mode
+    void set_verbose(bool verbose) { verbose_ = verbose; }
 
 private:
     llama_model * model_;
@@ -41,6 +44,7 @@ private:
     llama_context_ptr ctx_ptr_;
     
     size_t n_past_; // 마지막으로 처리된 토큰 수
+    bool verbose_;
 };
 
 #endif // LLMENGINE_H

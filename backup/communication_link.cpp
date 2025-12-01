@@ -74,21 +74,22 @@ void CommunicationLink::simulate_network_delay() {
 }
 
 // Sender → Receiver
-void CommunicationLink::send_task_to_receiver(std::shared_ptr<ContextTask> task) {
+void CommunicationLink::send_response_to_receiver(const SimpleContextResponse& response) {
     // Simulate network delay before sending
     simulate_network_delay();
     
     {
         std::lock_guard<std::mutex> lock(s2r_mutex_);
-        s2r_queue_.push(task);
+        s2r_queue_.push(response);
     }
     s2r_cv_.notify_one();
     
-    std::cout << "[CommunicationLink] Task " << task->context_id 
-              << " sent to receiver (queue size: " << s2r_queue_.size() << ")" << std::endl;
+    std::cout << "[CommunicationLink] Response for context " << response.context_id 
+              << " sent to receiver (size: " << response.context_buffer.size() 
+              << " bytes, queue size: " << s2r_queue_.size() << ")" << std::endl;
 }
 
-std::shared_ptr<ContextTask> CommunicationLink::receive_task_from_sender(int timeout_ms) {
+std::optional<SimpleContextResponse> CommunicationLink::receive_response_from_sender(int timeout_ms) {
     std::unique_lock<std::mutex> lock(s2r_mutex_);
     
     if (timeout_ms < 0) {
@@ -104,20 +105,21 @@ std::shared_ptr<ContextTask> CommunicationLink::receive_task_from_sender(int tim
     }
     
     if (shutdown_flag_ || s2r_queue_.empty()) {
-        return nullptr;
+        return std::nullopt;
     }
     
-    auto task = s2r_queue_.front();
+    SimpleContextResponse response = s2r_queue_.front();
     s2r_queue_.pop();
     
-    std::cout << "[CommunicationLink] Task " << task->context_id 
-              << " received by receiver (queue size: " << s2r_queue_.size() << ")" << std::endl;
+    std::cout << "[CommunicationLink] Response for context " << response.context_id 
+              << " received by receiver (size: " << response.context_buffer.size() 
+              << " bytes, queue size: " << s2r_queue_.size() << ")" << std::endl;
     
-    return task;
+    return response;
 }
 
 // Receiver → Sender
-void CommunicationLink::send_request_to_sender(const ContextRequest& request) {
+void CommunicationLink::send_request_to_sender(const SimpleContextRequest& request) {
     {
         std::lock_guard<std::mutex> lock(r2s_mutex_);
         r2s_queue_.push(request);
@@ -125,10 +127,11 @@ void CommunicationLink::send_request_to_sender(const ContextRequest& request) {
     r2s_cv_.notify_one();
     
     std::cout << "[CommunicationLink] Request for context " << request.context_id 
-              << " sent to sender (queue size: " << r2s_queue_.size() << ")" << std::endl;
+              << " (file: " << request.context_file_path << ") sent to sender "
+              << "(queue size: " << r2s_queue_.size() << ")" << std::endl;
 }
 
-std::optional<ContextRequest> CommunicationLink::receive_request_from_receiver(int timeout_ms) {
+std::optional<SimpleContextRequest> CommunicationLink::receive_request_from_receiver(int timeout_ms) {
     std::unique_lock<std::mutex> lock(r2s_mutex_);
     
     if (timeout_ms < 0) {
@@ -147,11 +150,12 @@ std::optional<ContextRequest> CommunicationLink::receive_request_from_receiver(i
         return std::nullopt;
     }
     
-    ContextRequest request = r2s_queue_.front();
+    SimpleContextRequest request = r2s_queue_.front();
     r2s_queue_.pop();
     
     std::cout << "[CommunicationLink] Request for context " << request.context_id 
-              << " received by sender (queue size: " << r2s_queue_.size() << ")" << std::endl;
+              << " (file: " << request.context_file_path << ") received by sender "
+              << "(queue size: " << r2s_queue_.size() << ")" << std::endl;
     
     return request;
 }

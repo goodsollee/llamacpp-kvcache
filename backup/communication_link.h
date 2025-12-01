@@ -12,8 +12,8 @@
  * CommunicationLink: Emulates network communication between SenderAgent and ReceiverAgent
  * 
  * Provides bidirectional message queues with configurable network delay simulation:
- * - Receiver → Sender: ContextRequest messages
- * - Sender → Receiver: ContextTask messages
+ * - Receiver → Sender: SimpleContextRequest messages (context_id, file_path)
+ * - Sender → Receiver: SimpleContextResponse messages (context_id, buffer)
  */
 class CommunicationLink {
 public:
@@ -25,12 +25,12 @@ public:
     void enable_delay_simulation(bool enable);
     
     // Sender-side API
-    void send_task_to_receiver(std::shared_ptr<ContextTask> task);
-    std::optional<ContextRequest> receive_request_from_receiver(int timeout_ms = -1);
+    void send_response_to_receiver(const SimpleContextResponse& response);
+    std::optional<SimpleContextRequest> receive_request_from_receiver(int timeout_ms = -1);
     
     // Receiver-side API
-    void send_request_to_sender(const ContextRequest& request);
-    std::shared_ptr<ContextTask> receive_task_from_sender(int timeout_ms = -1);
+    void send_request_to_sender(const SimpleContextRequest& request);
+    std::optional<SimpleContextResponse> receive_response_from_sender(int timeout_ms = -1);
     
     // Shutdown and reset
     void shutdown();
@@ -38,12 +38,12 @@ public:
     
 private:
     // Sender → Receiver direction
-    std::queue<std::shared_ptr<ContextTask>> s2r_queue_;
+    std::queue<SimpleContextResponse> s2r_queue_;
     std::mutex s2r_mutex_;
     std::condition_variable s2r_cv_;
     
     // Receiver → Sender direction
-    std::queue<ContextRequest> r2s_queue_;
+    std::queue<SimpleContextRequest> r2s_queue_;
     std::mutex r2s_mutex_;
     std::condition_variable r2s_cv_;
     

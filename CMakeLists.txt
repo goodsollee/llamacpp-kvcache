@@ -12,14 +12,14 @@ include_directories(${LLAMA_CPP_DIR}/include)      # llama.h 있는 경로
 include_directories(${LLAMA_CPP_DIR}/ggml/include) # ggml.h 있는 경로
 include_directories(${LLAMA_CPP_DIR}/common)       # common utilities
 
-# main executable 생성 (LLMEngine 클래스 사용)
-add_executable(main main.cpp LLMEngine.cpp experiment_utils.cpp)
+# load_kvcache executable 생성 (LLMEngine 클래스 사용)
+add_executable(load_kvcache load_kvcache.cpp LLMEngine.cpp utils.cpp)
 
-# Add vendor/nlohmann directory for json.hpp (needed by experiment_utils)
-target_include_directories(main PRIVATE ${LLAMA_CPP_DIR}/vendor/nlohmann)
+# Add vendor/nlohmann directory for json.hpp (needed by utils)
+target_include_directories(load_kvcache PRIVATE ${LLAMA_CPP_DIR}/vendor/nlohmann)
 
-# main에 라이브러리 링크
-target_link_libraries(main 
+# load_kvcache에 라이브러리 링크
+target_link_libraries(load_kvcache 
     ${LLAMA_CPP_DIR}/build/common/libcommon.a
     ${LLAMA_CPP_DIR}/build/bin/libllama.so
     ${LLAMA_CPP_DIR}/build/bin/libggml.so
@@ -31,18 +31,18 @@ target_link_libraries(main
 )
 
 # RPATH 설정
-set_target_properties(main PROPERTIES
+set_target_properties(load_kvcache PROPERTIES
     BUILD_RPATH "${LLAMA_CPP_DIR}/build/bin"
     INSTALL_RPATH "${LLAMA_CPP_DIR}/build/bin"
 )
 
 # CPU 최적화
-target_compile_options(main PRIVATE -O3 -march=native)
+target_compile_options(load_kvcache PRIVATE -O3 -march=native)
 
 # OpenMP (선택)
 find_package(OpenMP)
 if(OpenMP_CXX_FOUND)
-    target_link_libraries(main OpenMP::OpenMP_CXX)
+    target_link_libraries(load_kvcache OpenMP::OpenMP_CXX)
 endif()
 
 
@@ -80,21 +80,19 @@ endif()
 
 
 
-# agent_main executable (agent-based distributed processing)
-add_executable(agent_main
-    agent_main.cpp
+
+# sender_main executable (socket-based sender)
+add_executable(sender_main
+    sender_main.cpp
     senderAgent.cpp
-    receiverAgent.cpp
-    communication_link.cpp
-    context_queue_manager.cpp
-    LLMEngine.cpp
-    experiment_utils.cpp
+    socket_communication.cpp
+    message_serializer.cpp
 )
 
 # Add vendor/nlohmann directory for json.hpp
-target_include_directories(agent_main PRIVATE ${LLAMA_CPP_DIR}/vendor/nlohmann)
+target_include_directories(sender_main PRIVATE ${LLAMA_CPP_DIR}/vendor/nlohmann)
 
-target_link_libraries(agent_main
+target_link_libraries(sender_main
     ${LLAMA_CPP_DIR}/build/common/libcommon.a
     ${LLAMA_CPP_DIR}/build/bin/libllama.so
     ${LLAMA_CPP_DIR}/build/bin/libggml.so
@@ -106,16 +104,57 @@ target_link_libraries(agent_main
 )
 
 # RPATH 설정
-set_target_properties(agent_main PROPERTIES
+set_target_properties(sender_main PROPERTIES
     BUILD_RPATH "${LLAMA_CPP_DIR}/build/bin"
     INSTALL_RPATH "${LLAMA_CPP_DIR}/build/bin"
 )
 
 # CPU 최적화
-target_compile_options(agent_main PRIVATE -O3 -march=native)
+target_compile_options(sender_main PRIVATE -O3 -march=native)
 
 # OpenMP (선택)
-find_package(OpenMP)
 if(OpenMP_CXX_FOUND)
-    target_link_libraries(agent_main OpenMP::OpenMP_CXX)
+    target_link_libraries(sender_main OpenMP::OpenMP_CXX)
+endif()
+
+
+
+
+# receiver_main executable (socket-based receiver)
+add_executable(receiver_main
+    receiver_main.cpp
+    receiverAgent.cpp
+    context_queue_manager.cpp
+    socket_communication.cpp
+    message_serializer.cpp
+    LLMEngine.cpp
+    utils.cpp
+)
+
+# Add vendor/nlohmann directory for json.hpp
+target_include_directories(receiver_main PRIVATE ${LLAMA_CPP_DIR}/vendor/nlohmann)
+
+target_link_libraries(receiver_main
+    ${LLAMA_CPP_DIR}/build/common/libcommon.a
+    ${LLAMA_CPP_DIR}/build/bin/libllama.so
+    ${LLAMA_CPP_DIR}/build/bin/libggml.so
+    ${LLAMA_CPP_DIR}/build/bin/libggml-base.so
+    curl
+    pthread
+    m
+    dl
+)
+
+# RPATH 설정
+set_target_properties(receiver_main PROPERTIES
+    BUILD_RPATH "${LLAMA_CPP_DIR}/build/bin"
+    INSTALL_RPATH "${LLAMA_CPP_DIR}/build/bin"
+)
+
+# CPU 최적화
+target_compile_options(receiver_main PRIVATE -O3 -march=native)
+
+# OpenMP (선택)
+if(OpenMP_CXX_FOUND)
+    target_link_libraries(receiver_main OpenMP::OpenMP_CXX)
 endif()

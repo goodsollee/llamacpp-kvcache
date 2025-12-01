@@ -1,10 +1,11 @@
 #include "context_queue_manager.h"
 #include <iostream>
 
-ContextQueueManager::ContextQueueManager(int total_contexts)
+ContextQueueManager::ContextQueueManager(int total_contexts, bool verbose)
     : total_contexts_(total_contexts),
       completed_count_(0),
-      shutdown_flag_(false) {
+      shutdown_flag_(false),
+      verbose_(verbose) {
 }
 
 ContextQueueManager::~ContextQueueManager() {
@@ -21,7 +22,7 @@ void ContextQueueManager::add_ready_task(std::shared_ptr<ContextTask> task) {
         // Add to ready queue
         ready_queue_.push(task);
         
-        std::cout << "[QueueManager] Task " << task->context_id 
+        if(verbose_) std::cout << "[QueueManager] Task " << task->context_id 
                   << " added to ready queue (queue size: " << ready_queue_.size() << ")" << std::endl;
     }
     
@@ -48,7 +49,7 @@ std::shared_ptr<ContextTask> ContextQueueManager::get_next_task() {
     
     task->status = ContextTask::PROCESSING;
     
-    std::cout << "[QueueManager] Task " << task->context_id 
+    if(verbose_) std::cout << "[QueueManager] Task " << task->context_id 
               << " retrieved from queue (remaining: " << ready_queue_.size() << ")" << std::endl;
     
     return task;
@@ -67,7 +68,7 @@ void ContextQueueManager::mark_completed(int context_id, const std::string& resp
     
     int current_count = ++completed_count_;
     
-    std::cout << "[QueueManager] Task " << context_id 
+    if(verbose_) std::cout << "[QueueManager] Task " << context_id 
               << " marked completed (" << current_count << "/" << total_contexts_ << ")" << std::endl;
     
     // Notify if all completed
@@ -83,7 +84,11 @@ void ContextQueueManager::wait_for_all_completed() {
         return completed_count_.load() >= total_contexts_;
     });
     
-    std::cout << "[QueueManager] All tasks completed!" << std::endl;
+    if(verbose_) std::cout << "[QueueManager] All tasks completed!" << std::endl;
+}
+
+bool ContextQueueManager::is_all_completed() const {
+    return completed_count_.load() >= total_contexts_;
 }
 
 std::vector<std::string> ContextQueueManager::get_all_responses() {
@@ -101,6 +106,18 @@ std::vector<std::string> ContextQueueManager::get_all_responses() {
     }
     
     return responses;
+}
+
+std::vector<std::shared_ptr<ContextTask>> ContextQueueManager::get_all_tasks() const {
+    std::lock_guard<std::mutex> lock(const_cast<std::mutex&>(queue_mutex_));
+    
+    std::vector<std::shared_ptr<ContextTask>> tasks(total_contexts_);
+    for (const auto& pair : all_tasks_) {
+        if (pair.first < total_contexts_) {
+            tasks[pair.first] = pair.second;
+        }
+    }
+    return tasks;
 }
 
 void ContextQueueManager::shutdown() {

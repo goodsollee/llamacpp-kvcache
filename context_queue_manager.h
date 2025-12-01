@@ -11,7 +11,7 @@
 
 class ContextQueueManager {
 public:
-    ContextQueueManager(int total_contexts);
+    ContextQueueManager(int total_contexts, bool verbose = true);
     ~ContextQueueManager();
     
     // FileSender thread에서 호출: 파일 도착했을 때
@@ -26,8 +26,14 @@ public:
     // Main thread에서 호출: 모든 context 완료 대기
     void wait_for_all_completed();
     
+    // Check if all contexts are completed
+    bool is_all_completed() const;
+    
     // 완료된 context들의 response 가져오기 (context_id 순서대로)
     std::vector<std::string> get_all_responses();
+    
+    // Get all tasks (for timing information)
+    std::vector<std::shared_ptr<ContextTask>> get_all_tasks() const;
     
     // 종료 신호
     void shutdown();
@@ -44,6 +50,7 @@ private:
     std::condition_variable cv_completed_;  // 모든 task 완료 알림
     
     std::atomic<bool> shutdown_flag_;
+    bool verbose_;
 };
 
 #endif // CONTEXT_QUEUE_MANAGER_H
