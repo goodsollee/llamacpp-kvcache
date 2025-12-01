@@ -5,6 +5,15 @@
 #include <atomic>
 #include <vector>
 
+// Request structure sent from ReceiverAgent to SenderAgent
+struct ContextRequest {
+    int context_id;
+    std::string query_file;      // Query file path (relative to base_dir)
+    std::string context_file;    // Context file path for raw mode
+    std::string kvcache_file;    // KVCache file path for kvcache mode
+    int decoding_length;
+};
+
 struct ContextTask {
     int context_id;
     std::string context_content;

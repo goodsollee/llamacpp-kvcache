@@ -1,5 +1,6 @@
 #include "senderAgent.h"
 #include "receiverAgent.h"
+#include "communication_link.h"
 #include "experiment_utils.h"
 #include "arg.h"
 #include "common.h"
@@ -33,11 +34,20 @@ int main(int argc, char** argv) {
     // Set mode: "kvcache" to use pre-computed KV cache, "raw" to process full context
     std::string mode = "kvcache";  // Change to "raw" for traditional context processing
     
+    // Create communication link for network emulation
+    std::cout << "[Main] Creating CommunicationLink..." << std::endl;
+    CommunicationLink comm_link;
+    comm_link.set_delay_range(1000, 1400);  // 1000-1400ms network delay
+    comm_link.enable_delay_simulation(true);
+    
     // Create agents once (will be reused for all metadata directories)
     std::cout << "[Main] Creating SenderAgent and ReceiverAgent..." << std::endl;
     SenderAgent sender(metadata_dirs[0], mode);
-    ReceiverAgent receiver(metadata_dirs[0], mode, &sender);
-    sender.set_receiver(&receiver);
+    ReceiverAgent receiver(metadata_dirs[0], mode);
+    
+    // Connect agents through communication link
+    sender.set_comm_link(&comm_link);
+    receiver.set_comm_link(&comm_link);
     
     // Initialize receiver once (loads model)
     std::cout << "[Main] Initializing ReceiverAgent..." << std::endl;
@@ -56,16 +66,18 @@ int main(int argc, char** argv) {
         // Update metadata for subsequent iterations
         if (i > 0) {
             std::cout << "[Main] Updating metadata for agents..." << std::endl;
-            if (!sender.update_metadata(metadata_dir)) {
-                std::cerr << "Error: Failed to update sender metadata" << std::endl;
-                return 1;
-            }
+            sender.update_base_dir(metadata_dir);
             if (!receiver.update_metadata(metadata_dir)) {
                 std::cerr << "Error: Failed to update receiver metadata" << std::endl;
                 return 1;
             }
             sender.reset();
             receiver.reset();
+        }
+        
+        // Reset communication link for new iteration
+        if (i > 0) {
+            comm_link.reset();
         }
         
         // Start agents
@@ -75,6 +87,12 @@ int main(int argc, char** argv) {
         
         // Wait for completion
         receiver.wait_for_completion();
+        
+        // Shutdown communication link to unblock receiver thread
+        comm_link.shutdown();
+        
+        // Join receiver thread now that comm_link is shutdown
+        receiver.shutdown_threads();
         
         // Run aggregation
         std::string final_response = receiver.run_aggregation();

@@ -1,5 +1,5 @@
 #include "receiverAgent.h"
-#include "senderAgent.h"
+#include "communication_link.h"
 #include "experiment_utils.h"
 #include <fstream>
 #include <iostream>
@@ -9,12 +9,12 @@
 using json = nlohmann::json;
 
 ReceiverAgent::ReceiverAgent(const std::string& metadata_dir,
-                             const std::string& mode, SenderAgent* sender)
+                             const std::string& mode)
     : engine_(nullptr)
     , queue_manager_(nullptr)
     , metadata_dir_(metadata_dir)
     , mode_(mode)
-    , sender_(sender)
+    , comm_link_(nullptr)
     , total_processing_time_(0.0)
     , aggregation_time_(0.0)
 {
@@ -33,6 +33,9 @@ ReceiverAgent::~ReceiverAgent() {
     }
     if (requester_thread_.joinable()) {
         requester_thread_.join();
+    }
+    if (receiver_thread_.joinable()) {
+        receiver_thread_.join();
     }
 }
 
@@ -68,6 +71,10 @@ bool ReceiverAgent::init(const common_params& params) {
     return true;
 }
 
+void ReceiverAgent::set_comm_link(CommunicationLink* comm_link) {
+    comm_link_ = comm_link;
+}
+
 bool ReceiverAgent::load_metadata() {
     std::string metadata_path = metadata_dir_ + "/metadata.json";
     std::ifstream f(metadata_path);
@@ -86,7 +93,8 @@ bool ReceiverAgent::load_metadata() {
 void ReceiverAgent::start() {
     processor_thread_ = std::thread(&ReceiverAgent::processor_loop, this);
     requester_thread_ = std::thread(&ReceiverAgent::requester_loop, this);
-    std::cout << "[ReceiverAgent] Started processor and requester threads" << std::endl;
+    receiver_thread_ = std::thread(&ReceiverAgent::receiver_loop, this);
+    std::cout << "[ReceiverAgent] Started processor, requester, and receiver threads" << std::endl;
 }
 
 void ReceiverAgent::wait_for_completion() {
@@ -101,7 +109,7 @@ void ReceiverAgent::wait_for_completion() {
     std::cout << "[ReceiverAgent] All contexts completed in " 
               << total_processing_time_ << "ms!" << std::endl;
     
-    // Shutdown threads
+    // Shutdown queue manager to unblock processor and requester threads
     queue_manager_->shutdown();
     if (processor_thread_.joinable()) {
         processor_thread_.join();
@@ -109,11 +117,38 @@ void ReceiverAgent::wait_for_completion() {
     if (requester_thread_.joinable()) {
         requester_thread_.join();
     }
+    
+    std::cout << "[ReceiverAgent] Processor and requester threads joined" << std::endl;
 }
 
-void ReceiverAgent::receive_task(std::shared_ptr<ContextTask> task) {
-    queue_manager_->add_ready_task(task);
-    std::cout << "[ReceiverAgent] Received context " << task->context_id << std::endl;
+void ReceiverAgent::shutdown_threads() {
+    // Join receiver thread (should be called after comm_link shutdown)
+    if (receiver_thread_.joinable()) {
+        receiver_thread_.join();
+    }
+    std::cout << "[ReceiverAgent] All threads shutdown complete" << std::endl;
+}
+
+void ReceiverAgent::receiver_loop() {
+    std::cout << "[ReceiverAgent::Receiver] Started receiving tasks from sender" << std::endl;
+    
+    while (true) {
+        // Receive task from sender via communication link
+        auto task = comm_link_->receive_task_from_sender();
+        
+        if (!task) {
+            // Shutdown signal
+            std::cout << "[ReceiverAgent::Receiver] Received shutdown signal" << std::endl;
+            break;
+        }
+        
+        // Add to ready queue for processing
+        queue_manager_->add_ready_task(task);
+        std::cout << "[ReceiverAgent::Receiver] Received and queued context " 
+                  << task->context_id << std::endl;
+    }
+    
+    std::cout << "[ReceiverAgent::Receiver] Receiver loop exited" << std::endl;
 }
 
 void ReceiverAgent::processor_loop() {
@@ -167,8 +202,8 @@ void ReceiverAgent::processor_loop() {
 }
 
 void ReceiverAgent::requester_loop() {
-    if (!sender_) {
-        fprintf(stderr, "[ReceiverAgent::Requester] No sender set!\n");
+    if (!comm_link_) {
+        fprintf(stderr, "[ReceiverAgent::Requester] No communication link set!\n");
         return;
     }
     
@@ -176,10 +211,27 @@ void ReceiverAgent::requester_loop() {
     
     std::cout << "[ReceiverAgent::Requester] Requesting " << n_contexts << " contexts" << std::endl;
     
-    // 순차적으로 모든 context 요청
+    // 순차적으로 모든 context 요청 - ContextRequest로 파일 정보 전달
     for (int i = 0; i < n_contexts; i++) {
-        sender_->request_context(i);
-        std::cout << "[ReceiverAgent::Requester] Requested context " << i << std::endl;
+        const auto& ctx = metadata_["contexts"][i];
+        
+        // ContextRequest 생성 - 모든 필요한 파일 정보 포함
+        ContextRequest req;
+        req.context_id = i;
+        req.query_file = ctx["query_file"].get<std::string>();
+        req.decoding_length = ctx["decoding_length"];
+        
+        if (mode_ == "kvcache") {
+            req.kvcache_file = ctx["kvcache_file"].get<std::string>();
+            req.context_file = "";
+        } else {
+            req.context_file = ctx["context_file"].get<std::string>();
+            req.kvcache_file = "";
+        }
+        
+        comm_link_->send_request_to_sender(req);
+        std::cout << "[ReceiverAgent::Requester] Requested context " << i 
+                  << " (query: " << req.query_file << ")" << std::endl;
         
         // 요청 간 약간의 딜레이 (옵션)
         std::this_thread::sleep_for(std::chrono::milliseconds(100));

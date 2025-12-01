@@ -1,58 +1,36 @@
 #include "senderAgent.h"
-#include "receiverAgent.h"
+#include "communication_link.h"
 #include "experiment_utils.h"
 #include <fstream>
 #include <iostream>
 #include <random>
 #include <chrono>
 
-using json = nlohmann::json;
-
-SenderAgent::SenderAgent(const std::string& metadata_dir, const std::string& mode)
-    : metadata_dir_(metadata_dir)
+SenderAgent::SenderAgent(const std::string& base_dir, const std::string& mode)
+    : base_dir_(base_dir)
     , mode_(mode)
-    , receiver_(nullptr)
+    , comm_link_(nullptr)
     , shutdown_flag_(false)
 {
-    if (!load_metadata()) {
-        fprintf(stderr, "[SenderAgent] Failed to load metadata\n");
-    }
+    std::cout << "[SenderAgent] Initialized with base_dir: " << base_dir_ << std::endl;
 }
 
 SenderAgent::~SenderAgent() {
     shutdown();
 }
 
-bool SenderAgent::update_metadata(const std::string& metadata_dir) {
-    metadata_dir_ = metadata_dir;
-    return load_metadata();
+void SenderAgent::update_base_dir(const std::string& base_dir) {
+    base_dir_ = base_dir;
+    std::cout << "[SenderAgent] Updated base_dir to: " << base_dir_ << std::endl;
 }
 
 void SenderAgent::reset() {
-    std::lock_guard<std::mutex> lock(queue_mutex_);
-    // Clear the request queue
-    while (!request_queue_.empty()) {
-        request_queue_.pop();
-    }
+    // No internal queue to reset anymore
+    // All state managed by CommunicationLink
 }
 
-bool SenderAgent::load_metadata() {
-    std::string metadata_path = metadata_dir_ + "/metadata.json";
-    std::ifstream f(metadata_path);
-    if (!f.is_open()) {
-        fprintf(stderr, "[SenderAgent] Failed to open metadata: %s\n", metadata_path.c_str());
-        return false;
-    }
-    metadata_ = json::parse(f);
-    f.close();
-    
-    std::cout << "[SenderAgent] Loaded metadata with " 
-              << metadata_["n_contexts"] << " contexts" << std::endl;
-    return true;
-}
-
-void SenderAgent::set_receiver(ReceiverAgent* receiver) {
-    receiver_ = receiver;
+void SenderAgent::set_comm_link(CommunicationLink* comm_link) {
+    comm_link_ = comm_link;
 }
 
 void SenderAgent::start() {
@@ -65,7 +43,6 @@ void SenderAgent::shutdown() {
     if (shutdown_flag_) return;
     
     shutdown_flag_ = true;
-    queue_cv_.notify_all();
     
     if (listener_thread_.joinable()) {
         listener_thread_.join();
@@ -73,68 +50,48 @@ void SenderAgent::shutdown() {
     std::cout << "[SenderAgent] Shutdown complete" << std::endl;
 }
 
-void SenderAgent::request_context(int context_id) {
-    std::lock_guard<std::mutex> lock(queue_mutex_);
-    request_queue_.push(context_id);
-    queue_cv_.notify_one();
-    std::cout << "[SenderAgent] Received request for context " << context_id << std::endl;
-}
-
 void SenderAgent::listener_loop() {
-    std::random_device rd;
-    std::mt19937 g(rd());
-    
     while (!shutdown_flag_) {
-        int context_id = -1;
+        // Receive request from receiver via communication link
+        auto request_opt = comm_link_->receive_request_from_receiver();
         
-        {
-            std::unique_lock<std::mutex> lock(queue_mutex_);
-            queue_cv_.wait(lock, [this]() {
-                return !request_queue_.empty() || shutdown_flag_;
-            });
-            
-            if (shutdown_flag_) break;
-            
-            if (!request_queue_.empty()) {
-                context_id = request_queue_.front();
-                request_queue_.pop();
-            }
+        if (!request_opt.has_value()) {
+            // Shutdown signal
+            std::cout << "[SenderAgent] Listener loop exiting" << std::endl;
+            break;
         }
         
-        if (context_id >= 0) {
-            // Network delay simulation (1000~1400ms)
-            int delay_ms = 1000 + (g() % 400);
-            std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+        ContextRequest request = request_opt.value();
+        std::cout << "[SenderAgent] Received request for context " << request.context_id << std::endl;
+        
+        // Load context from files
+        auto task = load_context(request);
+        if (task && comm_link_) {
+            // Calculate total bytes sent
+            size_t total_bytes = task->query_content.size() + 
+                                task->context_content.size() + 
+                                task->kvcache_buffer.size();
             
-            // Load context and send to receiver
-            auto task = load_context(context_id);
-            if (task && receiver_) {
-                receiver_->receive_task(task);
-                std::cout << "[SenderAgent] Sent context " << context_id 
-                          << " to receiver (delay: " << delay_ms << "ms)" << std::endl;
-            }
+            // Send task to receiver via communication link (with network delay)
+            comm_link_->send_task_to_receiver(task);
+            std::cout << "[SenderAgent] Sent context " << request.context_id
+                      << " to receiver (size: " << total_bytes << " bytes)" << std::endl;
         }
     }
     
     std::cout << "[SenderAgent] Listener loop exited" << std::endl;
 }
 
-std::shared_ptr<ContextTask> SenderAgent::load_context(int context_id) {
-    if (context_id < 0 || context_id >= metadata_["n_contexts"].get<int>()) {
-        fprintf(stderr, "[SenderAgent] Invalid context_id: %d\n", context_id);
-        return nullptr;
-    }
+std::shared_ptr<ContextTask> SenderAgent::load_context(const ContextRequest& request) {
+    auto task = std::make_shared<ContextTask>(request.context_id, request.decoding_length);
     
-    const auto& ctx = metadata_["contexts"][context_id];
-    std::string query_file = metadata_dir_ + "/" + ctx["query_file"].get<std::string>();
-    int decoding_length = ctx["decoding_length"];
-    
-    auto task = std::make_shared<ContextTask>(context_id, decoding_length);
+    // Load query file
+    std::string query_file = base_dir_ + "/" + request.query_file;
     task->query_content = read_text(query_file);
     
     if (mode_ == "kvcache") {
         // Load kvcache file into buffer
-        std::string kvcache_file = metadata_dir_ + "/" + ctx["kvcache_file"].get<std::string>();
+        std::string kvcache_file = base_dir_ + "/" + request.kvcache_file;
         FILE* fp = fopen(kvcache_file.c_str(), "rb");
         if (!fp) {
             fprintf(stderr, "[SenderAgent] Error: failed to open kvcache file %s\n", kvcache_file.c_str());
@@ -154,7 +111,7 @@ std::shared_ptr<ContextTask> SenderAgent::load_context(int context_id) {
         task->context_content = "";  // No context content in kvcache mode
     } else {
         // Raw mode: load context text file
-        std::string context_file = metadata_dir_ + "/" + ctx["context_file"].get<std::string>();
+        std::string context_file = base_dir_ + "/" + request.context_file;
         task->context_content = read_text(context_file);
         task->kvcache_buffer.clear();  // No kvcache in raw mode
     }

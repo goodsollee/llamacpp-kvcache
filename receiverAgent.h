@@ -9,16 +9,19 @@
 #include "context_queue_manager.h"
 #include "context_task.h"
 
-class SenderAgent; // Forward declaration
+class CommunicationLink; // Forward declaration
 
 class ReceiverAgent {
 public:
     ReceiverAgent(const std::string& metadata_dir, 
-                  const std::string& mode, SenderAgent* sender);
+                  const std::string& mode);
     ~ReceiverAgent();
     
     // LLMEngine 초기화
     bool init(const common_params& params);
+    
+    // CommunicationLink 설정
+    void set_comm_link(CommunicationLink* comm_link);
     
     // Update metadata directory for next iteration
     bool update_metadata(const std::string& metadata_dir);
@@ -32,11 +35,11 @@ public:
     // 모든 context 처리 완료 대기
     void wait_for_completion();
     
+    // Shutdown all threads (call after comm_link shutdown)
+    void shutdown_threads();
+    
     // Aggregation 단계 실행
     std::string run_aggregation();
-    
-    // SenderAgent가 task를 전달하는 인터페이스
-    void receive_task(std::shared_ptr<ContextTask> task);
     
     // 성능 통계 가져오기
     double get_total_processing_time() const { return total_processing_time_; }
@@ -48,10 +51,11 @@ private:
     nlohmann::json metadata_;
     std::string metadata_dir_;
     std::string mode_;
-    SenderAgent* sender_;
+    CommunicationLink* comm_link_;
     
     std::thread processor_thread_;
     std::thread requester_thread_;
+    std::thread receiver_thread_;  // New thread for receiving tasks
     
     double total_processing_time_;
     double aggregation_time_;
@@ -64,6 +68,9 @@ private:
     
     // Requester thread 로직 (sender에게 요청)
     void requester_loop();
+    
+    // Receiver thread 로직 (sender로부터 task 수신)
+    void receiver_loop();
 };
 
 #endif // RECEIVER_AGENT_H

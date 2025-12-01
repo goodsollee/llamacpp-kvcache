@@ -85,6 +85,7 @@ add_executable(agent_main
     agent_main.cpp
     senderAgent.cpp
     receiverAgent.cpp
+    communication_link.cpp
     context_queue_manager.cpp
     LLMEngine.cpp
     experiment_utils.cpp
