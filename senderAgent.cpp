@@ -53,7 +53,7 @@ void SenderAgent::shutdown() {
 void SenderAgent::listener_loop() {
     while (!shutdown_flag_) {
         // Receive request from receiver via socket
-        auto message_opt = socket_server_->receive_message(1000);  // 1 second timeout
+        auto message_opt = socket_server_->receive_message(10);  // 10 ms timeout
         
         if (!message_opt.has_value()) {
             // Timeout or error - check shutdown flag

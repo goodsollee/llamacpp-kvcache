@@ -1,6 +1,9 @@
 ## How to run
 
+### turn on sender
 ./sender_main --port 8080 --base-dir ../datasets
+
+### turn on receiver
 ./receiver_main --host localhost --port 8080 -m ../../models/qwen2.5-7b/qwen2.5-7b-instruct-q8_0-00001-of-00003.gguf -ngl 100 --mode kvcache --verbose
 
 
