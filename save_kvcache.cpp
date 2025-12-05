@@ -60,6 +60,16 @@ int main(int argc, char ** argv) {
         params.n_predict = 50;
     }
     
+    // Set larger batch size to handle long contexts
+    if (params.n_batch == 512) {  // default value
+        params.n_batch = 4096;
+    }
+    if (params.n_ubatch == 512) {  // default value
+        params.n_ubatch = 4096;
+    }
+    
+    fprintf(stderr, "Batch size: %d, Ubatch size: %d\n", params.n_batch, params.n_ubatch);
+    
     // LLMEngine 초기화
     LLMEngine engine;
     
@@ -69,79 +79,107 @@ int main(int argc, char ** argv) {
         return 1;
     }
 
-    // Target directory to scan for .txt files
-    std::string target_dir = "../datasets/wcep/val/cluster_0010";
+    // Target directory containing sample folders (0000, 0001, ...)
+    std::string target_dir = "../../datasets/hafs_query/4contexts";
     
-    // Create kvcache directory inside target_dir
-    // std::filesystem::path target_path(target_dir);
-    // std::filesystem::path kvcache_dir = target_path / "kvcache";
-    // create kvcache directory on target_dir's parent dir
-    // std::filesystem::path kvcache_dir = std::filesystem::path(target_dir).parent_path() / "kvcache";
-    std::filesystem::path kvcache_dir = std::filesystem::path(target_dir);
-    
-    if (!std::filesystem::exists(kvcache_dir)) {
-        std::filesystem::create_directories(kvcache_dir);
-        fprintf(stderr, "Created kvcache directory: %s\n", kvcache_dir.string().c_str());
-    }
-    
-    // Scan for all .txt files in the target directory
-    fprintf(stderr, "\n=== Scanning directory for .txt files ===\n");
+    fprintf(stderr, "\n=== Scanning sample folders ===\n");
     fprintf(stderr, "Target directory: %s\n", target_dir.c_str());
-    fprintf(stderr, "KV cache directory: %s\n", kvcache_dir.string().c_str());
     
-    std::vector<std::string> context_paths = scan_txt_files(target_dir);
-    
-    if (context_paths.empty()) {
-        fprintf(stderr, "No .txt files found in directory: %s\n", target_dir.c_str());
+    if (!std::filesystem::exists(target_dir)) {
+        fprintf(stderr, "Target directory does not exist: %s\n", target_dir.c_str());
         return 1;
     }
     
-    fprintf(stderr, "Found %zu .txt files\n\n", context_paths.size());
+    // Get all sample folders (0000, 0001, ...)
+    std::vector<std::string> sample_folders;
+    for (const auto& entry : std::filesystem::directory_iterator(target_dir)) {
+        if (entry.is_directory()) {
+            sample_folders.push_back(entry.path().string());
+        }
+    }
+    std::sort(sample_folders.begin(), sample_folders.end());
     
-    // Process each context file
-    for (size_t i = 0; i < context_paths.size(); ++i) {
-        const std::string& context_path = context_paths[i];
+    if (sample_folders.empty()) {
+        fprintf(stderr, "No sample folders found in: %s\n", target_dir.c_str());
+        return 1;
+    }
+    
+    fprintf(stderr, "Found %zu sample folders\n\n", sample_folders.size());
+    
+    int total_files_processed = 0;
+    
+    // Process each sample folder
+    for (const auto& sample_folder : sample_folders) {
+        std::filesystem::path sample_path(sample_folder);
+        std::string sample_name = sample_path.filename().string();
         
-        // Clear state before processing each file to ensure independence
-        engine.clear_state();
+        // Paths for context and kvcache directories
+        std::filesystem::path context_dir = sample_path / "context";
+        std::filesystem::path kvcache_dir = sample_path / "kvcache";
         
-        // Extract filename without extension for kvcache naming
-        std::filesystem::path p(context_path);
-        std::string filename = p.stem().string();
-        std::filesystem::path kvcache_path = kvcache_dir / (filename + ".bin");
-
-        // if kvcache file already exists, delete
-        if (std::filesystem::exists(kvcache_path)) {
-            std::filesystem::remove(kvcache_path);
-            fprintf(stderr, "Deleted existing KV cache file: %s\n", kvcache_path.string().c_str());
-        }
+        fprintf(stderr, "\n=== Processing sample: %s ===\n", sample_name.c_str());
         
-        fprintf(stderr, "\n=== Processing file %zu/%zu ===\n", i + 1, context_paths.size());
-        fprintf(stderr, "Context file: %s\n", context_path.c_str());
-        fprintf(stderr, "Output cache: %s\n", kvcache_path.string().c_str());
-        
-        // Read context
-        std::string input_context = read_context(context_path);
-        if (input_context.empty()) {
-            fprintf(stderr, "⚠️  Skipping empty or unreadable file\n");
+        // Check if context directory exists
+        if (!std::filesystem::exists(context_dir)) {
+            fprintf(stderr, "⚠️  Context directory not found, skipping: %s\n", context_dir.string().c_str());
             continue;
         }
         
-        fprintf(stderr, "Context length: %zu characters\n", input_context.length());
-        
-        // Save KV cache
-        auto start_time = std::chrono::high_resolution_clock::now();
-        if (!engine.save_kvcache(input_context, kvcache_path.string())) {
-            fprintf(stderr, "❌ Failed to save KV cache for %s\n", context_path.c_str());
-            continue;
+        // Create kvcache directory if it doesn't exist
+        if (!std::filesystem::exists(kvcache_dir)) {
+            std::filesystem::create_directories(kvcache_dir);
+            fprintf(stderr, "Created kvcache directory: %s\n", kvcache_dir.string().c_str());
         }
-        auto end_time = std::chrono::high_resolution_clock::now();
-        double elapsed_ms = std::chrono::duration<double, std::milli>(end_time - start_time).count();
         
-        fprintf(stderr, "✅ Successfully saved KV cache\n");
-        fprintf(stderr, "⏱️  Processing time: %.2f ms\n", elapsed_ms);
+        // Get all .txt files in context directory (numbered like 00.txt, 01.txt, ...)
+        std::vector<std::string> context_files;
+        for (const auto& entry : std::filesystem::directory_iterator(context_dir)) {
+            if (entry.is_regular_file() && entry.path().extension() == ".txt") {
+                context_files.push_back(entry.path().string());
+            }
+        }
+        std::sort(context_files.begin(), context_files.end());
+        
+        fprintf(stderr, "Found %zu context files\n", context_files.size());
+        
+        // Process each context file in this sample
+        for (const auto& context_path : context_files) {
+            // Clear state before processing each file to ensure independence
+            engine.clear_state();
+            
+            // Extract filename (e.g., "00.txt" -> "00")
+            std::filesystem::path context_file(context_path);
+            std::string filename = context_file.stem().string();
+            std::filesystem::path kvcache_path = kvcache_dir / (filename + ".bin");
+            
+            fprintf(stderr, "\n  Processing: context/%s.txt -> kvcache/%s.bin\n", 
+                    filename.c_str(), filename.c_str());
+            
+            // Read context
+            std::string input_context = read_context(context_path);
+            if (input_context.empty()) {
+                fprintf(stderr, "  ⚠️  Skipping empty or unreadable file\n");
+                continue;
+            }
+            
+            fprintf(stderr, "  Context length: %zu characters\n", input_context.length());
+            
+            // Save KV cache
+            auto start_time = std::chrono::high_resolution_clock::now();
+            if (!engine.save_kvcache(input_context, kvcache_path.string())) {
+                fprintf(stderr, "  ❌ Failed to save KV cache\n");
+                continue;
+            }
+            auto end_time = std::chrono::high_resolution_clock::now();
+            double elapsed_ms = std::chrono::duration<double, std::milli>(end_time - start_time).count();
+            
+            fprintf(stderr, "  ✅ Successfully saved KV cache\n");
+            fprintf(stderr, "  ⏱️  Processing time: %.2f ms\n", elapsed_ms);
+            total_files_processed++;
+        }
     }
     
     fprintf(stderr, "\n=== All files processed ===\n");
+    fprintf(stderr, "Total files processed: %d\n", total_files_processed);
     return 0;
 }

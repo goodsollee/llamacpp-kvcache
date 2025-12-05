@@ -53,28 +53,46 @@ bool LLMEngine::save_kvcache(const std::string & prompt, const std::string & out
     auto tokenize_time = std::chrono::duration_cast<std::chrono::microseconds>(tokenize_end - tokenize_start).count();
     if(verbose_) fprintf(stderr, "[LLMEngine] ⏱️  Tokenization: %.2f ms (%zu tokens)\n", tokenize_time / 1000.0, tokens.size());
     
-    // prepare the batch
-    llama_batch batch = llama_batch_init(tokens.size(), 0, 1);
-    for (size_t i = 0; i < tokens.size(); i++) {
-        common_batch_add(batch, tokens[i], i, {0}, false);
-    }
-    batch.logits[batch.n_tokens - 1] = true;
+    // Get the batch size limit from the context parameters
+    const int32_t n_batch = llama_n_batch(ctx_);
     
-    // evaluate prompt (prefill)
-    // fprintf(stderr, "Processing prompt: %s\n", prompt.c_str());
+    // Process tokens in batches if they exceed n_batch
     auto prefill_start = std::chrono::high_resolution_clock::now();
-    if (llama_decode(ctx_, batch) != 0) {
-        fprintf(stderr, "[LLMEngine] Error: llama_decode failed\n");
-        llama_batch_free(batch);
-        return false;
+    llama_batch batch = llama_batch_init(n_batch, 0, 1);
+    
+    size_t total_tokens = tokens.size();
+    for (size_t i = 0; i < total_tokens; i += n_batch) {
+        // Clear the batch for this iteration
+        common_batch_clear(batch);
+        
+        // Determine how many tokens to process in this batch
+        size_t batch_size = std::min((size_t)n_batch, total_tokens - i);
+        
+        // Add tokens to batch
+        for (size_t j = 0; j < batch_size; j++) {
+            common_batch_add(batch, tokens[i + j], i + j, {0}, false);
+        }
+        
+        // Only set logits flag on the very last token of all batches
+        if (i + batch_size == total_tokens) {
+            batch.logits[batch.n_tokens - 1] = true;
+        }
+        
+        // Decode this batch
+        if (llama_decode(ctx_, batch) != 0) {
+            fprintf(stderr, "[LLMEngine] Error: llama_decode failed at batch %zu/%zu\n", i/n_batch + 1, (total_tokens + n_batch - 1)/n_batch);
+            llama_batch_free(batch);
+            return false;
+        }
     }
+    
     auto prefill_end = std::chrono::high_resolution_clock::now();
     auto prefill_time = std::chrono::duration_cast<std::chrono::microseconds>(prefill_end - prefill_start).count();
-    if(verbose_)fprintf(stderr, "[LLMEngine] ⏱️  Prefill (%ld tokens): %.2f ms (%.2f tokens/sec)\n", 
-            tokens.size(),
+    if(verbose_)fprintf(stderr, "[LLMEngine] ⏱️  Prefill (%zu tokens): %.2f ms (%.2f tokens/sec)\n", 
+            total_tokens,
             prefill_time / 1000.0, 
-            tokens.size() * 1000000.0 / prefill_time);
-    n_past_ = batch.n_tokens;
+            total_tokens * 1000000.0 / prefill_time);
+    n_past_ = total_tokens;
     
     // save state (KV cache + logits + embeddings) to file
     const size_t state_size = llama_state_get_size(ctx_);
