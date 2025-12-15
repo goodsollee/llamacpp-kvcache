@@ -393,6 +393,7 @@ std::string LLMEngine::decode(const std::string & prompt, int n_predict, uint32_
 
     // generate tokens
     std::string result;
+    std::string stop_reason = "unknown";  // Track why generation stopped
     llama_batch batch = llama_batch_init(1, 0, 1);
 
     auto decode_start = std::chrono::high_resolution_clock::now();
@@ -404,7 +405,9 @@ std::string LLMEngine::decode(const std::string & prompt, int n_predict, uint32_
     const int max_tokens = (n_predict < 0) ? 4096 : n_predict;  // Default max for unlimited
 
     int tokens_generated = 0;
-    bool prev_token_ended_with_newline = false;  // Track for detecting \n\n across token boundaries
+
+    fprintf(stderr, "[LLMEngine] Starting decode: n_predict=%d, max_tokens=%d, n_past=%d\n",
+            n_predict, max_tokens, n_past);
 
     for (int i = 0; i < max_tokens; i++) {
         auto t_start = std::chrono::high_resolution_clock::now();
@@ -412,40 +415,29 @@ std::string LLMEngine::decode(const std::string & prompt, int n_predict, uint32_
         // Sample next token from current context
         auto next_token = llama_sampler_sample(smpl, ctx_, -1);
 
-        // Check for EOS token (stop if n_predict < 0 means generate until EOS)
-        if (n_predict < 0 && (next_token == eos_token || next_token == eot_token)) {
-            if(verbose_) fprintf(stderr, "[LLMEngine] EOS token reached after %d tokens\n", i);
-            break;
-        }
-
         // Convert token to string
         auto next_token_str = token_to_piece(next_token);
 
-        // Check for string-level stop conditions (for unlimited mode)
-        if (n_predict < 0) {
-            // Stop on <|endoftext|> token - don't add to result
-            if (next_token_str == "<|endoftext|>") {
-                if(verbose_) fprintf(stderr, "[LLMEngine] <|endoftext|> token reached after %d tokens\n", tokens_generated);
-                break;
-            }
-
-            // Check for double newline stop condition
-            // Case 1: Token contains "\n\n" anywhere within it (e.g., ".\n\nThe")
-            // Case 2: Previous token ended with \n AND current token starts with \n
-            bool has_double_newline = (next_token_str.find("\n\n") != std::string::npos);
-            bool cross_token_double_newline = prev_token_ended_with_newline &&
-                                              !next_token_str.empty() &&
-                                              next_token_str[0] == '\n';
-
-            if (has_double_newline || cross_token_double_newline) {
-                if(verbose_) fprintf(stderr, "[LLMEngine] Double newline reached after %d tokens (within_token=%d, cross_token=%d)\n",
-                        tokens_generated, has_double_newline, cross_token_double_newline);
-                break;
-            }
+        // ALWAYS check for EOS/EOT token ID (stop regardless of n_predict)
+        if (next_token == eos_token || next_token == eot_token) {
+            fprintf(stderr, "[LLMEngine] EOS/EOT token (id=%d) reached after %d tokens\n",
+                    next_token, tokens_generated);
+            stop_reason = "EOS_TOKEN(id=" + std::to_string(next_token) + ")";
+            break;
         }
 
-        // Track if this token ends with newline for detecting cross-token \n\n
-        prev_token_ended_with_newline = (!next_token_str.empty() && next_token_str.back() == '\n');
+        // Check for string-based stop sequences (always check, as they may be multi-token)
+        // Stop on special end tokens (model-specific EOS markers)
+        // NOTE: Do NOT add '#' as stop sequence - it causes early termination on markdown headers
+        if (next_token_str.find("<|endoftext|>") != std::string::npos ||
+            next_token_str.find("<|im_end|>") != std::string::npos ||
+            next_token_str.find("<|eot_id|>") != std::string::npos ||
+            next_token_str.find("<|end|>") != std::string::npos) {
+            fprintf(stderr, "[LLMEngine] Stop sequence '%s' reached after %d tokens\n",
+                    next_token_str.c_str(), tokens_generated);
+            stop_reason = "STOP_SEQ(" + next_token_str + ")";
+            break;
+        }
 
         result += next_token_str;
         tokens_generated++;
@@ -453,12 +445,27 @@ std::string LLMEngine::decode(const std::string & prompt, int n_predict, uint32_
         // Feed the generated token back to model
         batch_clear(batch);
         batch_add(batch, next_token, n_past, true);
-        llama_decode(ctx_, batch);
+        int decode_result = llama_decode(ctx_, batch);
+        if (decode_result != 0) {
+            fprintf(stderr, "[LLMEngine] ERROR: llama_decode failed with code %d at token %d\n",
+                    decode_result, tokens_generated);
+            stop_reason = "DECODE_ERROR(code=" + std::to_string(decode_result) + ")";
+            break;
+        }
         n_past += 1;
 
         auto t_end = std::chrono::high_resolution_clock::now();
         auto duration = std::chrono::duration_cast<std::chrono::microseconds>(t_end - t_start).count();
         decode_latencies_ms.push_back(duration/1000);
+    }
+
+    // Log why loop ended and set stop_reason if max tokens reached
+    if (tokens_generated >= max_tokens) {
+        fprintf(stderr, "[LLMEngine] Decode completed: reached max_tokens=%d\n", max_tokens);
+        stop_reason = "MAX_TOKENS(" + std::to_string(max_tokens) + ")";
+    } else {
+        fprintf(stderr, "[LLMEngine] Decode stopped early at %d/%d tokens (see above for reason)\n",
+                tokens_generated, max_tokens);
     }
 
     auto decode_total_end = std::chrono::high_resolution_clock::now();
@@ -470,6 +477,9 @@ std::string LLMEngine::decode(const std::string & prompt, int n_predict, uint32_
 
     llama_batch_free(batch);
     llama_sampler_free(smpl);
+
+    // Log stop reason (don't append to result - it pollutes stored responses)
+    fprintf(stderr, "[LLMEngine] STOP_REASON: %s, tokens=%d\n", stop_reason.c_str(), tokens_generated);
 
     return result;
 }
