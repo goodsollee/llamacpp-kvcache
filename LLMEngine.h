@@ -1,49 +1,74 @@
 #ifndef LLMENGINE_H
 #define LLMENGINE_H
 
-#include "common.h"
-#include "llama-cpp.h"
+// Use pure llama.h C API (avoid common.h for ABI compatibility with CUDA build)
+#include "llama.h"
 
 #include <string>
 #include <vector>
-#include <memory>
+#include <cstdint>
+#include <functional>
+
+// Callback type for streaming token generation
+// Parameters: token string, token index (0-based), is_final (true when generation complete)
+using TokenCallback = std::function<void(const std::string& token, int token_idx, bool is_final)>;
+
+// Configuration parameters for model loading
+struct LLMEngineParams {
+    int32_t n_ctx = 4096;       // Context size
+    int32_t n_batch = 2048;     // Batch size
+    int32_t n_gpu_layers = -1;  // GPU layers (-1 = auto from env LLAMA_GPU_LAYERS, 0 = CPU only)
+    int32_t n_threads = 4;      // CPU threads
+    bool use_mmap = true;       // Memory map model
+    bool use_mlock = false;     // Lock model in memory
+};
 
 class LLMEngine {
 public:
     LLMEngine();
     ~LLMEngine();
 
-    // 모델 로드
-    bool load_model(const std::string & model_path, const common_params & params);
-    
-    // KV 캐시 저장
+    // Load model (uses LLMEngineParams instead of common_params)
+    bool load_model(const std::string & model_path, const LLMEngineParams & params = LLMEngineParams{});
+
+    // Save KV cache
     bool save_kvcache(const std::string & prompt, const std::string & output_path);
-    
-    // KV 캐시 파일에서 로드
+
+    // Load KV cache from file
     bool load_kvcache_from_file(const std::string & state_path);
-    
-    // KV 캐시 버퍼에서 로드
+
+    // Load KV cache from buffer
     bool load_kvcache_from_buffer(const std::vector<uint8_t> & state_data);
-    
-    // 디코드 (프롬프트 처리 + 생성 또는 KV 캐시에서 계속 생성)
+
+    // Decode (prompt processing + generation or continue from KV cache)
     std::string decode(const std::string & prompt, int n_predict, uint32_t seed = 1234);
-    
-    // 모델이 로드되었는지 확인
+
+    // Streaming decode - calls callback for each token as it's generated
+    // callback: called with (token_str, token_idx, is_final) for each token
+    // Returns: complete generated text (same as non-streaming version)
+    std::string decode_streaming(const std::string & prompt, int n_predict,
+                                 TokenCallback callback, uint32_t seed = 1234);
+
+    // Check if model is loaded
     bool is_loaded() const { return model_ != nullptr && ctx_ != nullptr; }
-    
-    // KV 캐시 및 컨텍스트 상태 초기화 (독립적인 처리를 위해)
+
+    // Clear KV cache and context state (for independent processing)
     void clear_state();
-    
+
     // Set verbose mode
     void set_verbose(bool verbose) { verbose_ = verbose; }
 
 private:
+    // Helper functions (replacing common.h helpers)
+    std::vector<llama_token> tokenize(const std::string & text, bool add_bos);
+    std::string token_to_piece(llama_token token);
+    void batch_clear(llama_batch & batch);
+    void batch_add(llama_batch & batch, llama_token token, llama_pos pos, bool logits);
+
     llama_model * model_;
     llama_context * ctx_;
-    llama_model_ptr model_ptr_;
-    llama_context_ptr ctx_ptr_;
-    
-    size_t n_past_; // 마지막으로 처리된 토큰 수
+
+    size_t n_past_;  // Last processed token count
     bool verbose_;
 };
 

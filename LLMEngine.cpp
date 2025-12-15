@@ -483,3 +483,180 @@ std::string LLMEngine::decode(const std::string & prompt, int n_predict, uint32_
 
     return result;
 }
+
+std::string LLMEngine::decode_streaming(const std::string & prompt, int n_predict,
+                                         TokenCallback callback, uint32_t seed) {
+    if (!is_loaded()) {
+        fprintf(stderr, "[LLMEngine] Error: Model not loaded\n");
+        if (callback) callback("", 0, true);
+        return "";
+    }
+
+    auto decode_total_start = std::chrono::high_resolution_clock::now();
+
+    // Check current KV cache position
+    llama_pos last_pos = llama_memory_seq_pos_max(llama_get_memory(ctx_), 0);
+    int n_past = (last_pos >= 0) ? (last_pos + 1) : 0;
+
+    // If KV cache is empty, process the entire prompt
+    // If KV cache exists, only process the new tokens (continuing from cached position)
+    auto prefill_start = std::chrono::high_resolution_clock::now();
+    if (n_past == 0) {
+        // No KV cache - clear and process from beginning
+        llama_memory_clear(llama_get_memory(ctx_), false);
+
+        // tokenize prompt (add BOS only when no KV cache)
+        auto tokens = tokenize(prompt, true);
+
+        // prepare the batch
+        llama_batch batch = llama_batch_init(tokens.size(), 0, 1);
+        for (size_t i = 0; i < tokens.size(); i++) {
+            batch_add(batch, tokens[i], i, false);
+        }
+        batch.logits[batch.n_tokens - 1] = true;
+
+        // evaluate prompt
+        if (llama_decode(ctx_, batch) != 0) {
+            fprintf(stderr, "[LLMEngine] Error: llama_decode failed\n");
+            llama_batch_free(batch);
+            if (callback) callback("", 0, true);
+            return "";
+        }
+        n_past = batch.n_tokens;
+        llama_batch_free(batch);
+
+        auto prefill_end = std::chrono::high_resolution_clock::now();
+        auto prefill_time = std::chrono::duration_cast<std::chrono::microseconds>(prefill_end - prefill_start).count();
+        if(verbose_) fprintf(stderr, "[LLMEngine] Prefill (%zu tokens): %.2f ms (%.2f tokens/sec)\n",
+                tokens.size(),
+                prefill_time / 1000.0,
+                tokens.size() * 1000000.0 / prefill_time);
+    } else {
+        // KV cache exists - check if we have additional prompt to process
+        bool has_prompt = !prompt.empty() && prompt != " " && prompt != "\n";
+
+        if (has_prompt) {
+            auto tokens = tokenize(prompt, false);
+
+            if (!tokens.empty()) {
+                llama_batch batch = llama_batch_init(tokens.size(), 0, 1);
+                for (size_t i = 0; i < tokens.size(); i++) {
+                    batch_add(batch, tokens[i], n_past + i, false);
+                }
+                batch.logits[batch.n_tokens - 1] = true;
+
+                if (llama_decode(ctx_, batch) != 0) {
+                    fprintf(stderr, "[LLMEngine] Error: llama_decode failed during prefill\n");
+                    llama_batch_free(batch);
+                    if (callback) callback("", 0, true);
+                    return "";
+                }
+                n_past += batch.n_tokens;
+                llama_batch_free(batch);
+
+                auto prefill_end = std::chrono::high_resolution_clock::now();
+                auto prefill_time = std::chrono::duration_cast<std::chrono::microseconds>(prefill_end - prefill_start).count();
+                if(verbose_) fprintf(stderr, "[LLMEngine] Prefill (%zu tokens): %.2f ms (%.2f tokens/sec)\n",
+                        tokens.size(),
+                        prefill_time / 1000.0,
+                        tokens.size() * 1000000.0 / prefill_time);
+            }
+        } else {
+            if(verbose_) fprintf(stderr, "[LLMEngine] Using loaded KV cache (n_past=%d), no additional prefill needed\n", n_past);
+        }
+    }
+
+    // create sampler
+    auto sparams = llama_sampler_chain_default_params();
+    llama_sampler * smpl = llama_sampler_chain_init(sparams);
+    llama_sampler_chain_add(smpl, llama_sampler_init_dist(seed));
+
+    // generate tokens
+    std::string result;
+    std::string stop_reason = "unknown";
+    llama_batch batch = llama_batch_init(1, 0, 1);
+
+    auto decode_start = std::chrono::high_resolution_clock::now();
+
+    // Get EOS token for stopping condition
+    const llama_token eos_token = llama_vocab_eos(llama_model_get_vocab(model_));
+    const llama_token eot_token = llama_vocab_eot(llama_model_get_vocab(model_));
+    const int max_tokens = (n_predict < 0) ? 4096 : n_predict;
+
+    int tokens_generated = 0;
+
+    if(verbose_) fprintf(stderr, "[LLMEngine] Starting streaming decode: n_predict=%d, max_tokens=%d, n_past=%d\n",
+            n_predict, max_tokens, n_past);
+
+    for (int i = 0; i < max_tokens; i++) {
+        // Sample next token from current context
+        auto next_token = llama_sampler_sample(smpl, ctx_, -1);
+
+        // Convert token to string
+        auto next_token_str = token_to_piece(next_token);
+
+        // Check for EOS/EOT token ID
+        if (next_token == eos_token || next_token == eot_token) {
+            if(verbose_) fprintf(stderr, "[LLMEngine] EOS/EOT token (id=%d) reached after %d tokens\n",
+                    next_token, tokens_generated);
+            stop_reason = "EOS_TOKEN(id=" + std::to_string(next_token) + ")";
+            // Final callback with is_final=true
+            if (callback) callback("", tokens_generated, true);
+            break;
+        }
+
+        // Check for string-based stop sequences
+        if (next_token_str.find("<|endoftext|>") != std::string::npos ||
+            next_token_str.find("<|im_end|>") != std::string::npos ||
+            next_token_str.find("<|eot_id|>") != std::string::npos ||
+            next_token_str.find("<|end|>") != std::string::npos) {
+            if(verbose_) fprintf(stderr, "[LLMEngine] Stop sequence '%s' reached after %d tokens\n",
+                    next_token_str.c_str(), tokens_generated);
+            stop_reason = "STOP_SEQ(" + next_token_str + ")";
+            if (callback) callback("", tokens_generated, true);
+            break;
+        }
+
+        result += next_token_str;
+        tokens_generated++;
+
+        // STREAMING: Call callback with the new token
+        if (callback) {
+            callback(next_token_str, tokens_generated - 1, false);
+        }
+
+        // Feed the generated token back to model
+        batch_clear(batch);
+        batch_add(batch, next_token, n_past, true);
+        int decode_result = llama_decode(ctx_, batch);
+        if (decode_result != 0) {
+            fprintf(stderr, "[LLMEngine] ERROR: llama_decode failed with code %d at token %d\n",
+                    decode_result, tokens_generated);
+            stop_reason = "DECODE_ERROR(code=" + std::to_string(decode_result) + ")";
+            if (callback) callback("", tokens_generated, true);
+            break;
+        }
+        n_past += 1;
+    }
+
+    // Check if max tokens reached
+    if (tokens_generated >= max_tokens) {
+        if(verbose_) fprintf(stderr, "[LLMEngine] Streaming decode completed: reached max_tokens=%d\n", max_tokens);
+        stop_reason = "MAX_TOKENS(" + std::to_string(max_tokens) + ")";
+        if (callback) callback("", tokens_generated, true);
+    }
+
+    auto decode_total_end = std::chrono::high_resolution_clock::now();
+    auto decode_total_time = std::chrono::duration_cast<std::chrono::microseconds>(decode_total_end - decode_start).count();
+    if(verbose_) fprintf(stderr, "[LLMEngine] Total streaming decode time: %.2f ms (%d tokens, %.2f tokens/sec)\n",
+            decode_total_time / 1000.0,
+            tokens_generated,
+            tokens_generated * 1000000.0 / decode_total_time);
+
+    llama_batch_free(batch);
+    llama_sampler_free(smpl);
+
+    if(verbose_) fprintf(stderr, "[LLMEngine] STOP_REASON: %s, tokens=%d\n", stop_reason.c_str(), tokens_generated);
+
+    return result;
+}
