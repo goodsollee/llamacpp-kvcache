@@ -127,6 +127,9 @@ bool LLMEngine::load_model(const std::string & model_path, const LLMEngineParams
     ctx_params.n_threads = params.n_threads;
     ctx_params.n_threads_batch = params.n_threads;
 
+    ctx_params.type_k = GGML_TYPE_Q8_0;  // INT8
+    ctx_params.type_v = GGML_TYPE_Q8_0;  // INT8
+
     // Create context
     ctx_ = llama_init_from_model(model_, ctx_params);
     if (!ctx_) {

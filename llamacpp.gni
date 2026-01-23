@@ -1,0 +1,15 @@
+# Copyright 2025 The WebRTC Authors. All rights reserved.
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Build configuration for llama.cpp integration
+
+declare_args() {
+  # Enable llama.cpp LLM inference (default: false for backward compatibility)
+  enable_llama_inference = false
+
+  # Path to llama.cpp source/build directory
+  # Default: bundled llama.cpp submodule at third_party/llamacpp-kvcache/llama.cpp
+  # Pinned version: b7158 (Dec 2025, tested with WebRTC libc++ ABI)
+  # Override via: gn gen out/Release --args='llama_cpp_dir="/path/to/llama.cpp"'
+  llama_cpp_dir = "//third_party/llamacpp-kvcache/llama.cpp"
+}

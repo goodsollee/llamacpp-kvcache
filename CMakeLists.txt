@@ -4,8 +4,28 @@ project(llama_benchmark)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-# llama.cpp 최상위 경로
-set(LLAMA_CPP_DIR "${CMAKE_SOURCE_DIR}/..")   # benchmark/ 기준
+# llama.cpp path - configurable via:
+#   1. cmake -DLLAMA_CPP_DIR=/path/to/llama.cpp
+#   2. Environment variable LLAMA_CPP_DIR
+#   3. Default: sibling directory ../llama.cpp
+if(NOT DEFINED LLAMA_CPP_DIR)
+    if(DEFINED ENV{LLAMA_CPP_DIR})
+        set(LLAMA_CPP_DIR "$ENV{LLAMA_CPP_DIR}")
+    else()
+        set(LLAMA_CPP_DIR "${CMAKE_SOURCE_DIR}/../llama.cpp")
+    endif()
+endif()
+
+# Verify llama.cpp exists
+if(NOT EXISTS "${LLAMA_CPP_DIR}/include/llama.h")
+    message(FATAL_ERROR
+        "llama.cpp not found at: ${LLAMA_CPP_DIR}\n"
+        "Please set LLAMA_CPP_DIR via:\n"
+        "  cmake -DLLAMA_CPP_DIR=/path/to/llama.cpp ..\n"
+        "  or export LLAMA_CPP_DIR=/path/to/llama.cpp")
+endif()
+
+message(STATUS "Using llama.cpp at: ${LLAMA_CPP_DIR}")
 
 # include 경로 추가
 include_directories(${LLAMA_CPP_DIR}/include)      # llama.h 있는 경로

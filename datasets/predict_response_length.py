@@ -11,7 +11,7 @@ import argparse
 parser = argparse.ArgumentParser(description='WCEP 요약 생성 및 예측 길이 테스트')
 parser.add_argument('--quantization', type=str, choices=['8bit', '16bit', 'bf16'], default='bf16',
                     help='모델 양자화 방식 (8bit, 16bit, bf16). 기본값: bf16')
-parser.add_argument('--model', type=str, choices=['llama', 'qwen'], default='qwen',
+parser.add_argument('--model', type=str, choices=['llama', 'qwen', 'qwen32b', 'qwen72b'], default='qwen',
                     help='사용할 모델 (llama, qwen). 기본값: qwen')
 args = parser.parse_args()
 
@@ -19,7 +19,9 @@ args = parser.parse_args()
 # 모델 선택
 MODEL_MAP = {
     'llama': 'meta-llama/Llama-3.1-8B-Instruct',
-    'qwen': 'Qwen/Qwen2.5-7B-Instruct'
+    'qwen': 'Qwen/Qwen2.5-7B-Instruct',
+    'qwen32b': 'Qwen/Qwen2.5-32B-Instruct',
+    'qwen72b': 'Qwen/Qwen2.5-72B-Instruct'
 }
 MODEL_NAME = MODEL_MAP[args.model]
 QUANTIZATION = args.quantization
@@ -64,7 +66,7 @@ except Exception as e:
     exit()
 
 # --- 2. 모든 cluster 디렉토리 찾기 ---
-cluster_dirs = sorted(glob.glob("wcep/val/cluster_*"))#[0:5]
+cluster_dirs = sorted(glob.glob("wcep/val/cluster_*"))[0:10]
 print(f"\n총 {len(cluster_dirs)}개의 cluster 발견")
 
 results = []

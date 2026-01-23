@@ -1,0 +1,110 @@
+# Copyright 2025 The WebRTC Authors. All rights reserved.
+# SPDX-License-Identifier: BSD-3-Clause
+
+import("//third_party/llamacpp-kvcache/llamacpp.gni")
+
+if (enable_llama_inference) {
+  config("llama_cpp_config") {
+    # Only include llama.h C API headers (no common.h for ABI compatibility)
+    include_dirs = [
+      "$llama_cpp_dir/include",
+      "$llama_cpp_dir/ggml/include",
+      "$llama_cpp_dir/vendor",  # For nlohmann/json.hpp used by utils.cpp
+      ".",  # For local headers (LLMEngine.h, etc.)
+    ]
+
+    defines = [ "ENABLE_LLAMA_INFERENCE" ]
+
+    # Suppress warnings for external code and llamacpp wrapper
+    cflags_cc = [
+      "-Wno-unused-variable",
+      "-Wno-unused-function",
+      "-Wno-shadow",
+    ]
+  }
+
+  config("llama_cpp_link_config") {
+    # Use bundled llama.cpp libraries with CUDA support
+    # Built via: scripts/build_llama_libcxx.sh --cuda
+    _llama_build_dir = "//third_party/llamacpp-kvcache/llama.cpp/build_libcxx"
+
+    lib_dirs = [ "$_llama_build_dir/bin" ]
+
+    libs = [
+      "llama",
+      "ggml",
+      "ggml-cpu",
+      "ggml-cuda",  # CUDA backend
+      "ggml-base",
+      "pthread",
+      "m",
+      "dl",
+      "stdc++",  # libstdc++ runtime for CUDA
+    ]
+
+    # Linker flags for shared library support:
+    # - rpath: Tell runtime linker where to find llama.cpp libs
+    # - allow-shlib-undefined: Allow undefined glibc symbols in shared libs (runtime resolved)
+    # - unresolved-symbols: Additional flag for glibc version mismatch
+    ldflags = [
+      "-Wl,-rpath,/home/juheon/webrtc/src/third_party/llamacpp-kvcache/llama.cpp/build_libcxx/bin",
+      "-Wl,--allow-shlib-undefined",
+      "-Wl,--unresolved-symbols=ignore-in-shared-libs",
+    ]
+  }
+
+  # Configs to remove for external code (disables Chromium clang plugin)
+  _llama_remove_configs = [ "//build/config/clang:find_bad_constructs" ]
+
+  # Core LLM Engine library
+  source_set("llm_engine") {
+    sources = [
+      "LLMEngine.cpp",
+      "LLMEngine.h",
+    ]
+
+    public_configs = [ ":llama_cpp_config" ]
+    # Use all_dependent_configs to propagate linker flags to final executable
+    all_dependent_configs = [ ":llama_cpp_link_config" ]
+    configs -= _llama_remove_configs
+  }
+
+  # Context queue manager for multi-context processing
+  source_set("context_queue") {
+    sources = [
+      "context_queue_manager.cpp",
+      "context_queue_manager.h",
+      "context_task.h",
+    ]
+
+    public_configs = [ ":llama_cpp_config" ]
+    configs -= _llama_remove_configs
+  }
+
+  # Utilities
+  source_set("llama_utils") {
+    sources = [
+      "utils.cpp",
+      "utils.h",
+    ]
+
+    public_configs = [ ":llama_cpp_config" ]
+    configs -= _llama_remove_configs
+  }
+
+  # Combined llama.cpp integration library
+  source_set("llamacpp_integration") {
+    public_deps = [
+      ":llm_engine",
+      ":context_queue",
+      ":llama_utils",
+    ]
+
+    public_configs = [ ":llama_cpp_config" ]
+    # Linker flags propagated via llm_engine's all_dependent_configs
+  }
+
+  # Print configuration info at GN time
+  print("[GN] llama.cpp integration enabled")
+  print("[GN] Using llama.cpp at: $llama_cpp_dir")
+}

@@ -1,1 +1,48 @@
+# Build artifacts
 build/*
+
+# Model files
+*.gguf
+*.safetensors
+*.pth
+*.pt
+*.ckpt
+
+# Datasets - large data files
+datasets/archive/
+datasets/raw_dataset/
+datasets/processed/
+datasets/processed_old*/
+datasets/length_prediction/
+datasets/benchmark_results/
+datasets/logs_*/
+datasets/wcep/
+datasets/wcep_experiment/
+datasets/hafs_query/
+datasets/hafs_sequence/
+
+# Log files
+*.log
+datasets/*.log
+
+# CSV results (generated)
+datasets/*.csv
+
+# Plan docs (personal notes)
+PLAN/
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+.ipynb_checkpoints/
+
+# Temporary files
+*.tmp
+*.temp
+
+# Root level length_prediction data
+length_prediction/*.json
+length_prediction/*.zip
+length_prediction/checkpoints/
+length_prediction/data/
