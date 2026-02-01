@@ -192,7 +192,7 @@ trap cleanup EXIT
 if [ "$SERVER_RUNNING" = false ]; then
     echo -e "${YELLOW}Starting llama-server...${NC}"
     
-    # Start server in background, redirect output to hide verbose logs
+    # Start server in background, completely suppress all output
     $LLAMA_SERVER \
         -m "$MODEL_PATH" \
         -ngl $N_GPU_LAYERS \
@@ -200,15 +200,18 @@ if [ "$SERVER_RUNNING" = false ]; then
         --host 0.0.0.0 \
         --port $PORT \
         --log-disable \
-        2>/dev/null &
+        > /dev/null 2>&1 &
     
     SERVER_PID=$!
     
     # Wait for server to be ready
     echo -n "Waiting for server to start"
-    for i in {1..60}; do
-        if curl -s "http://localhost:$PORT/health" &> /dev/null; then
+    for i in {1..120}; do
+        # Check if server responds with 200 OK on health endpoint
+        HEALTH=$(curl -s -o /dev/null -w "%{http_code}" "http://localhost:$PORT/health" 2>/dev/null || echo "000")
+        if [ "$HEALTH" = "200" ]; then
             echo -e " ${GREEN}Ready!${NC}"
+            sleep 2  # Extra wait for model to fully load
             break
         fi
         
