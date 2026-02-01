@@ -27,6 +27,31 @@ except ImportError:
     HAS_REQUESTS = False
 
 
+# Model KV cache parameters (can be overridden via --model-config)
+# Default: Qwen2.5-7B
+MODEL_CONFIGS = {
+    'qwen2.5-7b': {'n_layers': 28, 'n_kv_heads': 4, 'head_dim': 128, 'dtype_bytes': 2},
+    'qwen2.5-3b': {'n_layers': 36, 'n_kv_heads': 2, 'head_dim': 128, 'dtype_bytes': 2},
+    'qwen2.5-32b': {'n_layers': 64, 'n_kv_heads': 8, 'head_dim': 128, 'dtype_bytes': 2},
+    'llama3-8b': {'n_layers': 32, 'n_kv_heads': 8, 'head_dim': 128, 'dtype_bytes': 2},
+    'llama3-70b': {'n_layers': 80, 'n_kv_heads': 8, 'head_dim': 128, 'dtype_bytes': 2},
+}
+DEFAULT_MODEL = 'qwen2.5-7b'
+
+
+def calc_kv_cache_mb(n_tokens: int, model_config: dict) -> float:
+    """Calculate KV cache size in MB.
+    KV cache = n_tokens * n_layers * 2(K+V) * n_kv_heads * head_dim * dtype_bytes
+    """
+    size_bytes = (n_tokens * 
+                  model_config['n_layers'] * 
+                  2 *  # K and V
+                  model_config['n_kv_heads'] * 
+                  model_config['head_dim'] * 
+                  model_config['dtype_bytes'])
+    return size_bytes / (1024 * 1024)
+
+
 def find_wcep_data():
     """Find WCEP 1k-2k dataset file."""
     possible_paths = [
@@ -240,22 +265,23 @@ def run_with_server(server_url: str, prompt: str, n_predict: int = 512) -> dict:
 
 def print_header():
     """Print table header."""
-    print("\n" + "=" * 100)
-    print(f"{'idx':>4} | {'ctx_tok':>8} | {'prefill_ms':>11} | {'decode_ms':>11} | {'out_tok':>8} | {'prefill_t/s':>11} | {'decode_t/s':>11}")
-    print("-" * 100)
+    print("\n" + "=" * 120)
+    print(f"{'idx':>4} | {'ctx_tok':>8} | {'kv_MB':>8} | {'prefill_ms':>11} | {'decode_ms':>11} | {'out_tok':>8} | {'prefill_t/s':>11} | {'decode_t/s':>11}")
+    print("-" * 120)
 
 
-def print_row(idx: int, ctx_tokens: int, result: dict):
+def print_row(idx: int, ctx_tokens: int, result: dict, model_config: dict):
     """Print a result row."""
+    kv_mb = calc_kv_cache_mb(ctx_tokens, model_config)
     if result['success']:
         # Clear line and print (handles interleaved server logs)
-        row = f"\r{idx:>4} | {ctx_tokens:>8} | {result['prefill_ms']:>11.1f} | {result['decode_ms']:>11.1f} | {result['output_tokens']:>8} | {result['prefill_tps']:>11.1f} | {result['decode_tps']:>11.1f}"
+        row = f"\r{idx:>4} | {ctx_tokens:>8} | {kv_mb:>8.2f} | {result['prefill_ms']:>11.1f} | {result['decode_ms']:>11.1f} | {result['output_tokens']:>8} | {result['prefill_tps']:>11.1f} | {result['decode_tps']:>11.1f}"
         print(row)
     else:
-        print(f"\r{idx:>4} | {ctx_tokens:>8} | {'ERROR':>11} | {result.get('error', 'Unknown')[:20]}")
+        print(f"\r{idx:>4} | {ctx_tokens:>8} | {kv_mb:>8.2f} | {'ERROR':>11} | {result.get('error', 'Unknown')[:20]}")
 
 
-def print_summary(results: list):
+def print_summary(results: list, model_config: dict):
     """Print summary statistics."""
     successful = [r for r in results if r['success']]
     
@@ -263,9 +289,9 @@ def print_summary(results: list):
         print("\nNo successful runs!")
         return
     
-    print("\n" + "=" * 100)
+    print("\n" + "=" * 120)
     print("SUMMARY")
-    print("-" * 100)
+    print("-" * 120)
     
     avg_prefill = sum(r['prefill_ms'] for r in successful) / len(successful)
     avg_decode = sum(r['decode_ms'] for r in successful) / len(successful)
@@ -273,14 +299,16 @@ def print_summary(results: list):
     avg_decode_tps = sum(r['decode_tps'] for r in successful) / len(successful)
     avg_ctx = sum(r['ctx_tokens'] for r in successful) / len(successful)
     avg_out = sum(r['output_tokens'] for r in successful) / len(successful)
+    avg_kv_mb = calc_kv_cache_mb(int(avg_ctx), model_config)
     
     print(f"Total samples: {len(results)}, Successful: {len(successful)}")
     print(f"Avg context tokens:  {avg_ctx:.0f}")
+    print(f"Avg KV cache size:   {avg_kv_mb:.2f} MB")
     print(f"Avg output tokens:   {avg_out:.0f}")
     print(f"Avg prefill time:    {avg_prefill:.1f} ms ({avg_prefill_tps:.1f} tokens/s)")
     print(f"Avg decode time:     {avg_decode:.1f} ms ({avg_decode_tps:.1f} tokens/s)")
     print(f"Avg total time:      {(avg_prefill + avg_decode):.1f} ms")
-    print("=" * 100)
+    print("=" * 120)
 
 
 def main():
@@ -293,8 +321,14 @@ def main():
     parser.add_argument('--samples', type=int, default=None, help='Number of samples to run (default: all)')
     parser.add_argument('--output', '-o', type=str, help='Output JSON file for results')
     parser.add_argument('--llama-cli', type=str, help='Path to llama-cli executable')
+    parser.add_argument('--model-config', type=str, default='qwen2.5-7b',
+                        choices=list(MODEL_CONFIGS.keys()),
+                        help=f'Model config for KV cache calculation (default: qwen2.5-7b). Options: {list(MODEL_CONFIGS.keys())}')
     
     args = parser.parse_args()
+    
+    # Get model config for KV cache calculation
+    model_config = MODEL_CONFIGS[args.model_config]
     
     # Validate args
     if not args.model and not args.server:
@@ -356,7 +390,7 @@ def main():
             result['cluster'] = sample.get('cluster', f'sample_{idx}')
             
             results.append(result)
-            print_row(idx, ctx_tokens, result)
+            print_row(idx, ctx_tokens, result, model_config)
             
             # Flush output for real-time viewing
             sys.stdout.flush()
@@ -365,7 +399,7 @@ def main():
         print("\n\nInterrupted by user")
     
     # Print summary
-    print_summary(results)
+    print_summary(results, model_config)
     
     # Save results if output specified
     if args.output:
