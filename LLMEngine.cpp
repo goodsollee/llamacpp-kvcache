@@ -1,10 +1,12 @@
 #include "LLMEngine.h"
 
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
-#include <cstdlib>
 #include <chrono>
 #include <algorithm>
+#include <set>
+#include <unordered_map>
 
 LLMEngine::LLMEngine()
     : model_(nullptr),
@@ -127,8 +129,8 @@ bool LLMEngine::load_model(const std::string & model_path, const LLMEngineParams
     ctx_params.n_threads = params.n_threads;
     ctx_params.n_threads_batch = params.n_threads;
 
-    ctx_params.type_k = GGML_TYPE_Q8_0;  // INT8
-    ctx_params.type_v = GGML_TYPE_Q8_0;  // INT8
+    ctx_params.type_k = GGML_TYPE_F16;  // INT8
+    ctx_params.type_v = GGML_TYPE_F16;  // INT8
 
     // Create context
     ctx_ = llama_init_from_model(model_, ctx_params);
@@ -242,6 +244,10 @@ bool LLMEngine::save_kvcache(const std::string & prompt, const std::string & out
     return true;
 }
 
+int32_t LLMEngine::n_layers() const {
+    return model_ ? llama_model_n_layer(model_) : 0;
+}
+
 void LLMEngine::clear_state() {
     if (!is_loaded()) {
         fprintf(stderr, "[LLMEngine] Warning: Model not loaded, nothing to clear\n");
@@ -251,9 +257,529 @@ void LLMEngine::clear_state() {
     // Clear KV cache for all sequences (data=true clears the actual data buffers)
     llama_memory_clear(llama_get_memory(ctx_), true);
 
+    // Clear per-layer validity masks (sparse KV cache extension)
+    llama_kv_cache_clear_layer_valid(ctx_);
+
     // Reset internal position counter
     n_past_ = 0;
 }
+
+// --- Sparse KV cache I/O (per-layer pruned) ---
+// Uses only the llama C API to avoid ABI issues (libstdc++ vs libc++)
+
+static const uint32_t SPRV_MAGIC   = 0x53505256;  // "SPRV"
+static const uint32_t SPRV_VERSION = 1;
+
+namespace {
+
+// Buffer reader helper — no exceptions (WebRTC uses -fno-exceptions)
+struct BufReader {
+    const uint8_t * data;
+    size_t total;
+    size_t off;
+    bool err;
+
+    BufReader(const uint8_t * d, size_t s) : data(d), total(s), off(0), err(false) {}
+
+    template<typename T> T read_val() {
+        T v{};
+        if (off + sizeof(T) > total) { err = true; return v; }
+        memcpy(&v, data + off, sizeof(T));
+        off += sizeof(T);
+        return v;
+    }
+
+    const uint8_t * read_bytes(size_t n) {
+        if (off + n > total) { err = true; return nullptr; }
+        const uint8_t * p = data + off;
+        off += n;
+        return p;
+    }
+};
+
+// Buffer writer helper
+struct BufWriter {
+    std::vector<uint8_t> & buf;
+    BufWriter(std::vector<uint8_t> & b) : buf(b) {}
+
+    template<typename T> void write_val(T v) {
+        const uint8_t * p = (const uint8_t *)&v;
+        buf.insert(buf.end(), p, p + sizeof(T));
+    }
+
+    void write_bytes(const uint8_t * src, size_t n) {
+        buf.insert(buf.end(), src, src + n);
+    }
+};
+
+// Parse the per-sequence state buffer format from llama_state_seq_get_data
+struct SeqKVState {
+    uint32_t cell_count;
+    std::vector<int32_t> positions;   // cell positions
+    uint32_t v_trans;
+    uint32_t n_layer;
+
+    struct LayerK {
+        int32_t  k_type;
+        uint64_t k_row_size;
+        const uint8_t * k_data;       // points into the original buffer
+    };
+
+    struct LayerVNormal {
+        int32_t  v_type;
+        uint64_t v_row_size;
+        const uint8_t * v_data;
+    };
+
+    struct LayerVTrans {
+        int32_t  v_type;
+        uint32_t v_size_el;
+        uint32_t n_embd_v_gqa;
+        const uint8_t * v_data;
+    };
+
+    std::vector<LayerK> k_layers;
+    std::vector<LayerVNormal> v_layers;      // only if !v_trans
+    std::vector<LayerVTrans> vt_layers;      // only if v_trans
+
+    // position -> cell index mapping
+    std::unordered_map<int32_t, uint32_t> pos_to_cell;
+
+    bool parse(const uint8_t * data, size_t size) {
+        BufReader r(data, size);
+
+        uint32_t n_stream = r.read_val<uint32_t>();
+        if (r.err || n_stream != 1) return false;
+
+        cell_count = r.read_val<uint32_t>();
+        if (r.err) return false;
+
+        // Read cell metadata
+        positions.resize(cell_count);
+        for (uint32_t i = 0; i < cell_count; i++) {
+            positions[i] = r.read_val<int32_t>();
+            uint32_t n_seq_id = r.read_val<uint32_t>();
+            for (uint32_t j = 0; j < n_seq_id; j++) {
+                r.read_val<int32_t>();  // seq_id, discard
+            }
+            if (r.err) return false;
+            pos_to_cell[positions[i]] = i;
+        }
+
+        v_trans = r.read_val<uint32_t>();
+        n_layer = r.read_val<uint32_t>();
+        if (r.err) return false;
+
+        // Read K data for all layers
+        k_layers.resize(n_layer);
+        for (uint32_t l = 0; l < n_layer; l++) {
+            k_layers[l].k_type = r.read_val<int32_t>();
+            k_layers[l].k_row_size = r.read_val<uint64_t>();
+            size_t total_k = cell_count * k_layers[l].k_row_size;
+            k_layers[l].k_data = r.read_bytes(total_k);
+            if (r.err) return false;
+        }
+
+        // Read V data for all layers
+        if (!v_trans) {
+            v_layers.resize(n_layer);
+            for (uint32_t l = 0; l < n_layer; l++) {
+                v_layers[l].v_type = r.read_val<int32_t>();
+                v_layers[l].v_row_size = r.read_val<uint64_t>();
+                size_t total_v = cell_count * v_layers[l].v_row_size;
+                v_layers[l].v_data = r.read_bytes(total_v);
+                if (r.err) return false;
+            }
+        } else {
+            vt_layers.resize(n_layer);
+            for (uint32_t l = 0; l < n_layer; l++) {
+                vt_layers[l].v_type = r.read_val<int32_t>();
+                vt_layers[l].v_size_el = r.read_val<uint32_t>();
+                vt_layers[l].n_embd_v_gqa = r.read_val<uint32_t>();
+                size_t total_v = cell_count * vt_layers[l].n_embd_v_gqa * vt_layers[l].v_size_el;
+                vt_layers[l].v_data = r.read_bytes(total_v);
+                if (r.err) return false;
+            }
+        }
+
+        return true;
+    }
+};
+
+} // anonymous namespace
+
+bool LLMEngine::save_sparse_kvcache(const std::string & output_path,
+                                     const std::vector<std::vector<uint32_t>> & per_layer_kept_positions) {
+    if (!is_loaded()) {
+        fprintf(stderr, "[LLMEngine] Error: Model not loaded\n");
+        return false;
+    }
+
+    auto start = std::chrono::high_resolution_clock::now();
+
+    // Step 1: Get full seq-0 state via C API
+    const size_t seq_size = llama_state_seq_get_size(ctx_, 0);
+    std::vector<uint8_t> seq_buf(seq_size);
+    const size_t written = llama_state_seq_get_data(ctx_, seq_buf.data(), seq_buf.size(), 0);
+    if (written == 0) {
+        fprintf(stderr, "[LLMEngine] Error: failed to get seq state\n");
+        return false;
+    }
+    seq_buf.resize(written);
+
+    // Step 2: Parse the seq state buffer
+    SeqKVState state;
+    if (!state.parse(seq_buf.data(), seq_buf.size())) {
+        fprintf(stderr, "[LLMEngine] Error: failed to parse seq state buffer\n");
+        return false;
+    }
+
+    const uint32_t n_layers = state.n_layer;
+    if (per_layer_kept_positions.size() != n_layers) {
+        fprintf(stderr, "[LLMEngine] Error: per_layer_kept_positions has %zu layers, expected %u\n",
+                per_layer_kept_positions.size(), n_layers);
+        return false;
+    }
+
+    // Step 3: Write SPRV format
+    std::vector<uint8_t> out;
+    BufWriter w(out);
+
+    w.write_val<uint32_t>(SPRV_MAGIC);
+    w.write_val<uint32_t>(SPRV_VERSION);
+    w.write_val<uint32_t>(n_layers);
+    w.write_val<uint32_t>(state.cell_count);  // original_n_cells
+    w.write_val<uint32_t>(state.v_trans);
+
+    for (uint32_t l = 0; l < n_layers; l++) {
+        std::vector<uint32_t> kept = per_layer_kept_positions[l];
+        std::sort(kept.begin(), kept.end());
+        uint32_t n_kept = kept.size();
+
+        w.write_val<uint32_t>(n_kept);
+        for (uint32_t pos : kept) {
+            w.write_val<uint32_t>(pos);
+        }
+
+        // K data
+        auto & kl = state.k_layers[l];
+        w.write_val<int32_t>(kl.k_type);
+        w.write_val<uint64_t>(kl.k_row_size);
+        for (uint32_t pos : kept) {
+            auto it = state.pos_to_cell.find((int32_t)pos);
+            if (it == state.pos_to_cell.end()) {
+                fprintf(stderr, "[LLMEngine] Error: position %u not found in KV cache\n", pos);
+                return false;
+            }
+            uint32_t ci = it->second;
+            w.write_bytes(kl.k_data + ci * kl.k_row_size, kl.k_row_size);
+        }
+
+        // V data
+        if (!state.v_trans) {
+            auto & vl = state.v_layers[l];
+            w.write_val<int32_t>(vl.v_type);
+            w.write_val<uint64_t>(vl.v_row_size);
+            for (uint32_t pos : kept) {
+                uint32_t ci = state.pos_to_cell[(int32_t)pos];
+                w.write_bytes(vl.v_data + ci * vl.v_row_size, vl.v_row_size);
+            }
+        } else {
+            auto & vl = state.vt_layers[l];
+            w.write_val<int32_t>(vl.v_type);
+            w.write_val<uint32_t>(vl.v_size_el);
+            w.write_val<uint32_t>(vl.n_embd_v_gqa);
+            for (uint32_t pos : kept) {
+                uint32_t ci = state.pos_to_cell[(int32_t)pos];
+                // Write all embedding dims for this cell
+                for (uint32_t j = 0; j < vl.n_embd_v_gqa; j++) {
+                    size_t src_off = (ci + j * state.cell_count) * vl.v_size_el;
+                    w.write_bytes(vl.v_data + src_off, vl.v_size_el);
+                }
+            }
+        }
+    }
+
+    // Write to file
+    FILE * fp = fopen(output_path.c_str(), "wb");
+    if (!fp) {
+        fprintf(stderr, "[LLMEngine] Error: failed to open %s for writing\n", output_path.c_str());
+        return false;
+    }
+    fwrite(out.data(), 1, out.size(), fp);
+    fclose(fp);
+
+    auto end = std::chrono::high_resolution_clock::now();
+    auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(end - start).count();
+
+    if (verbose_) {
+        fprintf(stderr, "[LLMEngine] Sparse KV saved: %zu bytes (full: %zu, %.1f%%), %.2f ms, %s\n",
+                out.size(), seq_buf.size(), out.size() * 100.0 / seq_buf.size(),
+                elapsed / 1000.0, output_path.c_str());
+    }
+
+    return true;
+}
+
+bool LLMEngine::load_sparse_kvcache_from_file(const std::string & state_path) {
+    if (!is_loaded()) {
+        fprintf(stderr, "[LLMEngine] Error: Model not loaded\n");
+        return false;
+    }
+
+    FILE * fp = fopen(state_path.c_str(), "rb");
+    if (!fp) {
+        fprintf(stderr, "[LLMEngine] Error: failed to open %s\n", state_path.c_str());
+        return false;
+    }
+    fseek(fp, 0, SEEK_END);
+    std::vector<uint8_t> data(ftell(fp));
+    fseek(fp, 0, SEEK_SET);
+    const size_t nread = fread(data.data(), 1, data.size(), fp);
+    fclose(fp);
+
+    if (nread != data.size()) {
+        fprintf(stderr, "[LLMEngine] Error: short read (expected %zu, got %zu)\n", data.size(), nread);
+        return false;
+    }
+
+    return load_sparse_kvcache_from_buffer(data);
+}
+
+bool LLMEngine::load_sparse_kvcache_from_buffer(const std::vector<uint8_t> & data) {
+    if (!is_loaded()) {
+        fprintf(stderr, "[LLMEngine] Error: Model not loaded\n");
+        return false;
+    }
+
+    auto start = std::chrono::high_resolution_clock::now();
+
+    BufReader r(data.data(), data.size());
+
+    // Parse SPRV header
+    uint32_t magic = r.read_val<uint32_t>();
+    uint32_t version = r.read_val<uint32_t>();
+    uint32_t n_layers = r.read_val<uint32_t>();
+    uint32_t original_n_cells = r.read_val<uint32_t>();
+    uint32_t v_trans = r.read_val<uint32_t>();
+
+    if (r.err || magic != SPRV_MAGIC || version != SPRV_VERSION) {
+        fprintf(stderr, "[LLMEngine] Error: invalid SPRV header (magic=0x%X, version=%u)\n", magic, version);
+        return false;
+    }
+
+    if (verbose_) {
+        fprintf(stderr, "[LLMEngine] SPRV: %u layers, %u original cells, v_trans=%u\n",
+                n_layers, original_n_cells, v_trans);
+    }
+
+    // Read per-layer data and compute cross-layer union
+    struct LayerData {
+        std::vector<uint32_t> kept_positions;
+        int32_t  k_type;
+        uint64_t k_row_size;
+        const uint8_t * k_data;
+        int32_t  v_type;
+        uint64_t v_row_size;    // non-transposed
+        uint32_t v_size_el;     // transposed
+        uint32_t n_embd_v_gqa;  // transposed
+        const uint8_t * v_data;
+    };
+
+    std::vector<LayerData> layers(n_layers);
+    std::set<uint32_t> union_set;
+
+    for (uint32_t l = 0; l < n_layers; l++) {
+        uint32_t n_kept = r.read_val<uint32_t>();
+        if (r.err) return false;
+
+        layers[l].kept_positions.resize(n_kept);
+        for (uint32_t i = 0; i < n_kept; i++) {
+            layers[l].kept_positions[i] = r.read_val<uint32_t>();
+            union_set.insert(layers[l].kept_positions[i]);
+        }
+        if (r.err) return false;
+
+        // K data
+        layers[l].k_type = r.read_val<int32_t>();
+        layers[l].k_row_size = r.read_val<uint64_t>();
+        layers[l].k_data = r.read_bytes(n_kept * layers[l].k_row_size);
+        if (r.err) return false;
+
+        // V data
+        layers[l].v_type = r.read_val<int32_t>();
+        if (!v_trans) {
+            layers[l].v_row_size = r.read_val<uint64_t>();
+            layers[l].v_data = r.read_bytes(n_kept * layers[l].v_row_size);
+        } else {
+            layers[l].v_size_el = r.read_val<uint32_t>();
+            layers[l].n_embd_v_gqa = r.read_val<uint32_t>();
+            size_t total_v = n_kept * layers[l].n_embd_v_gqa * layers[l].v_size_el;
+            layers[l].v_data = r.read_bytes(total_v);
+        }
+        if (r.err) return false;
+    }
+
+    // Build union positions → cell index mapping
+    std::vector<uint32_t> union_positions(union_set.begin(), union_set.end());
+    std::sort(union_positions.begin(), union_positions.end());
+    uint32_t n_union = union_positions.size();
+
+    std::unordered_map<uint32_t, uint32_t> pos_to_union_cell;
+    for (uint32_t i = 0; i < n_union; i++) {
+        pos_to_union_cell[union_positions[i]] = i;
+    }
+
+    if (verbose_) {
+        fprintf(stderr, "[LLMEngine] Sparse KV union: %u cells (original: %u, ratio: %.1f%%)\n",
+                n_union, original_n_cells, n_union * 100.0 / original_n_cells);
+    }
+
+    // Construct a standard seq state buffer with union cells
+    // Format: n_stream(1) + cell_count + meta + v_trans + n_layer + K data + V data
+    // Pre-allocate to avoid excessive reallocs (rough estimate: 2 * data.size())
+    std::vector<uint8_t> seq_buf;
+    seq_buf.reserve(data.size() * 2);
+    BufWriter w(seq_buf);
+
+    // Header
+    w.write_val<uint32_t>(1);       // n_stream
+    w.write_val<uint32_t>(n_union); // cell_count
+
+    // Cell metadata: each cell gets its position + seq_id=0
+    for (uint32_t i = 0; i < n_union; i++) {
+        w.write_val<int32_t>((int32_t)union_positions[i]);  // pos
+        w.write_val<uint32_t>(1);    // n_seq_id
+        w.write_val<int32_t>(0);     // seq_id = 0
+    }
+
+    // Data header
+    w.write_val<uint32_t>(v_trans);
+    w.write_val<uint32_t>(n_layers);
+
+    // K data for all layers — union-sized, zero-filled for missing positions
+    for (uint32_t l = 0; l < n_layers; l++) {
+        auto & ld = layers[l];
+        w.write_val<int32_t>(ld.k_type);
+        w.write_val<uint64_t>(ld.k_row_size);
+
+        // Build per-layer kept position → sparse index mapping
+        std::unordered_map<uint32_t, uint32_t> kept_idx;
+        for (uint32_t ki = 0; ki < ld.kept_positions.size(); ki++) {
+            kept_idx[ld.kept_positions[ki]] = ki;
+        }
+
+        // Write K rows for each union cell
+        std::vector<uint8_t> zero_row(ld.k_row_size, 0);
+        for (uint32_t i = 0; i < n_union; i++) {
+            uint32_t pos = union_positions[i];
+            auto it = kept_idx.find(pos);
+            if (it != kept_idx.end()) {
+                w.write_bytes(ld.k_data + it->second * ld.k_row_size, ld.k_row_size);
+            } else {
+                w.write_bytes(zero_row.data(), ld.k_row_size);
+            }
+        }
+    }
+
+    // V data for all layers
+    if (!v_trans) {
+        for (uint32_t l = 0; l < n_layers; l++) {
+            auto & ld = layers[l];
+            w.write_val<int32_t>(ld.v_type);
+            w.write_val<uint64_t>(ld.v_row_size);
+
+            std::unordered_map<uint32_t, uint32_t> kept_idx;
+            for (uint32_t ki = 0; ki < ld.kept_positions.size(); ki++) {
+                kept_idx[ld.kept_positions[ki]] = ki;
+            }
+
+            std::vector<uint8_t> zero_row(ld.v_row_size, 0);
+            for (uint32_t i = 0; i < n_union; i++) {
+                uint32_t pos = union_positions[i];
+                auto it = kept_idx.find(pos);
+                if (it != kept_idx.end()) {
+                    w.write_bytes(ld.v_data + it->second * ld.v_row_size, ld.v_row_size);
+                } else {
+                    w.write_bytes(zero_row.data(), ld.v_row_size);
+                }
+            }
+        }
+    } else {
+        for (uint32_t l = 0; l < n_layers; l++) {
+            auto & ld = layers[l];
+            w.write_val<int32_t>(ld.v_type);
+            w.write_val<uint32_t>(ld.v_size_el);
+            w.write_val<uint32_t>(ld.n_embd_v_gqa);
+
+            std::unordered_map<uint32_t, uint32_t> kept_idx;
+            for (uint32_t ki = 0; ki < ld.kept_positions.size(); ki++) {
+                kept_idx[ld.kept_positions[ki]] = ki;
+            }
+
+            uint32_t n_kept = ld.kept_positions.size();
+            std::vector<uint8_t> zero_el(ld.v_size_el, 0);
+
+            // Transposed V layout: for each embedding dim j, n_union elements
+            for (uint32_t j = 0; j < ld.n_embd_v_gqa; j++) {
+                for (uint32_t i = 0; i < n_union; i++) {
+                    uint32_t pos = union_positions[i];
+                    auto it = kept_idx.find(pos);
+                    if (it != kept_idx.end()) {
+                        // Source: sparse data is stored as [n_kept cells][n_embd_v_gqa dims]
+                        // for each kept cell ki, the j-th dim is at offset (ki * n_embd_v_gqa + j) * v_size_el
+                        size_t src_off = (it->second * ld.n_embd_v_gqa + j) * ld.v_size_el;
+                        w.write_bytes(ld.v_data + src_off, ld.v_size_el);
+                    } else {
+                        w.write_bytes(zero_el.data(), ld.v_size_el);
+                    }
+                }
+            }
+        }
+    }
+
+    // Clear ALL state before loading: KV cells + layer validity masks
+    llama_memory_clear(llama_get_memory(ctx_), true);
+    llama_kv_cache_clear_layer_valid(ctx_);
+
+    fprintf(stderr, "state_read_meta: head_cur = 0, head = 0, cell_count = %u, dest_seq_id = 0\n", n_union);
+
+    // Load the constructed state buffer via C API
+    size_t loaded = llama_state_seq_set_data(ctx_, seq_buf.data(), seq_buf.size(), 0);
+    if (loaded == 0) {
+        fprintf(stderr, "[LLMEngine] Error: llama_state_seq_set_data failed\n");
+        return false;
+    }
+
+    // Set per-layer validity masks via C API
+    for (uint32_t l = 0; l < n_layers; l++) {
+        // Convert kept positions to cell indices in the union layout
+        std::vector<uint32_t> valid_cells;
+        for (uint32_t pos : layers[l].kept_positions) {
+            auto it = pos_to_union_cell.find(pos);
+            if (it != pos_to_union_cell.end()) {
+                valid_cells.push_back(it->second);
+            }
+        }
+        llama_kv_cache_set_layer_valid(ctx_, l, valid_cells.data(), valid_cells.size(), n_union);
+    }
+
+    // Set n_past_ from union
+    llama_pos last_pos = llama_memory_seq_pos_max(llama_get_memory(ctx_), 0);
+    n_past_ = (last_pos >= 0) ? (last_pos + 1) : 0;
+
+    auto end = std::chrono::high_resolution_clock::now();
+    auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(end - start).count();
+
+    if (verbose_) {
+        fprintf(stderr, "[LLMEngine] Sparse KV loaded: %zu bytes → %zu bytes seq state, %.2f ms, n_past=%zu, union=%u cells\n",
+                data.size(), seq_buf.size(), elapsed / 1000.0, n_past_, n_union);
+    }
+
+    return true;
+}
+
+// --- Standard KV cache I/O ---
 
 bool LLMEngine::load_kvcache_from_file(const std::string & state_path) {
     if (!is_loaded()) {
@@ -292,6 +818,15 @@ bool LLMEngine::load_kvcache_from_buffer(const std::vector<uint8_t> & state_data
         fprintf(stderr, "[LLMEngine] Error: state buffer is empty\n");
         return false;
     }
+    if (state_data.size() >= 4) {
+        uint32_t magic;
+        std::memcpy(&magic, state_data.data(), sizeof(magic));
+        if (magic == SPRV_MAGIC) {
+            if (verbose_) fprintf(stderr, "[LLMEngine] SPRV detected, routing to sparse load\n");
+            return load_sparse_kvcache_from_buffer(state_data);
+        }
+    }
+
 
     auto restore_start = std::chrono::high_resolution_clock::now();
     const size_t restored = llama_state_set_data(ctx_, state_data.data(), state_data.size());
@@ -481,6 +1016,9 @@ std::string LLMEngine::decode(const std::string & prompt, int n_predict, uint32_
     llama_batch_free(batch);
     llama_sampler_free(smpl);
 
+    // Update member n_past_ to reflect actual KV cache position
+    n_past_ = n_past;
+
     // Log stop reason (don't append to result - it pollutes stored responses)
     fprintf(stderr, "[LLMEngine] STOP_REASON: %s, tokens=%d\n", stop_reason.c_str(), tokens_generated);
 
@@ -658,6 +1196,9 @@ std::string LLMEngine::decode_streaming(const std::string & prompt, int n_predic
 
     llama_batch_free(batch);
     llama_sampler_free(smpl);
+
+    // Update member n_past_ to reflect actual KV cache position
+    n_past_ = n_past;
 
     if(verbose_) fprintf(stderr, "[LLMEngine] STOP_REASON: %s, tokens=%d\n", stop_reason.c_str(), tokens_generated);
 
