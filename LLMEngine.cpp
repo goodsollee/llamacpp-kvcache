@@ -132,6 +132,9 @@ bool LLMEngine::load_model(const std::string & model_path, const LLMEngineParams
     ctx_params.type_k = GGML_TYPE_F16;  // INT8
     ctx_params.type_v = GGML_TYPE_F16;  // INT8
 
+    // Save params for context recreation in clear_state()
+    ctx_params_ = ctx_params;
+
     // Create context
     ctx_ = llama_init_from_model(model_, ctx_params);
     if (!ctx_) {
@@ -143,6 +146,123 @@ bool LLMEngine::load_model(const std::string & model_path, const LLMEngineParams
 
     fprintf(stderr, "[LLMEngine] Model loaded successfully from %s (gpu_layers=%d)\n",
             model_path.c_str(), n_gpu_layers);
+
+    // GPU warm-up: force compilation/caching of prefill + decode Metal/CUDA kernels now,
+    // so the very first real HAFS flow does not pay a ~30s one-time JIT cost.
+    auto warmup_start = std::chrono::high_resolution_clock::now();
+    const llama_vocab * vocab = llama_model_get_vocab(model_);
+    llama_token bos = llama_vocab_bos(vocab);
+    if (bos == LLAMA_TOKEN_NULL) bos = 1;  // sane fallback
+
+    llama_batch wbatch = llama_batch_init(1, 0, 1);
+    batch_add(wbatch, bos, 0, /*logits=*/true);
+    if (llama_decode(ctx_, wbatch) == 0) {
+        // Force autoregressive-decode kernels to compile as well (distinct from prefill)
+        auto sparams = llama_sampler_chain_default_params();
+        llama_sampler * wsmpl = llama_sampler_chain_init(sparams);
+        llama_sampler_chain_add(wsmpl, llama_sampler_init_dist(0));
+        for (int i = 0; i < 3; i++) {
+            llama_token t = llama_sampler_sample(wsmpl, ctx_, -1);
+            batch_clear(wbatch);
+            batch_add(wbatch, t, 1 + i, /*logits=*/true);
+            if (llama_decode(ctx_, wbatch) != 0) break;
+        }
+        llama_sampler_free(wsmpl);
+    }
+    llama_batch_free(wbatch);
+    llama_synchronize(ctx_);
+
+    // Discard warm-up state so the first real flow starts from a pristine ctx
+    llama_memory_clear(llama_get_memory(ctx_), true);
+    llama_kv_cache_clear_layer_valid(ctx_);
+    llama_synchronize(ctx_);
+
+    auto warmup_end = std::chrono::high_resolution_clock::now();
+    auto warmup_ms = std::chrono::duration_cast<std::chrono::milliseconds>(warmup_end - warmup_start).count();
+    fprintf(stderr, "[LLMEngine] GPU warm-up complete (%lld ms)\n", (long long)warmup_ms);
+
+    // Sparse-path warm-up: the BOS warm-up above only exercises the dense
+    // attention kernel. The V23 sparse decode path (set_layer_valid +
+    // masked attention) uses a distinct Metal/CUDA pipeline that stays
+    // cold until first SPRV flow — observed as a 15–34s stall on one flow
+    // per process on MacBook(Metal)/Jetson(CUDA). Pre-compile it now with
+    // a synthetic prefill + layer_valid mask + few generated tokens.
+    {
+        auto sp_start = std::chrono::high_resolution_clock::now();
+        const int32_t n_warm = 256;
+        const int32_t n_batch_ctx = (int32_t)llama_n_batch(ctx_);
+        const int32_t chunk = n_batch_ctx < n_warm ? n_batch_ctx : n_warm;
+        llama_batch sbatch = llama_batch_init(chunk, 0, 1);
+
+        llama_token bos_s = llama_vocab_bos(vocab);
+        if (bos_s == LLAMA_TOKEN_NULL) bos_s = 1;
+
+        bool sp_ok = true;
+        for (int32_t pos = 0; pos < n_warm && sp_ok; pos += chunk) {
+            batch_clear(sbatch);
+            int32_t this_chunk = chunk < (n_warm - pos) ? chunk : (n_warm - pos);
+            for (int32_t i = 0; i < this_chunk; i++) {
+                llama_token t = (pos == 0 && i == 0)
+                                    ? bos_s
+                                    : (llama_token)(2 + (i % 32));
+                bool want_logits = (pos + i == n_warm - 1);
+                batch_add(sbatch, t, pos + i, want_logits);
+            }
+            if (llama_decode(ctx_, sbatch) != 0) {
+                sp_ok = false;
+                fprintf(stderr,
+                        "[LLMEngine] sparse warm-up prefill failed at pos=%d\n",
+                        pos);
+                break;
+            }
+        }
+        llama_batch_free(sbatch);
+
+        if (sp_ok) {
+            // Synthetic validity mask: keep every other cell on every layer.
+            // Realistic-enough sparsity to trigger the masked-attention kernel.
+            const int32_t n_layers = llama_model_n_layer(model_);
+            const uint32_t n_cells_total = (uint32_t)n_warm;
+            std::vector<uint32_t> valid_cells;
+            valid_cells.reserve(n_cells_total / 2);
+            for (uint32_t c = 0; c < n_cells_total; c += 2) {
+                valid_cells.push_back(c);
+            }
+            for (int32_t l = 0; l < n_layers; l++) {
+                llama_kv_cache_set_layer_valid(ctx_, l, valid_cells.data(),
+                                               (uint32_t)valid_cells.size(),
+                                               n_cells_total);
+            }
+            llama_synchronize(ctx_);
+
+            llama_batch dbatch = llama_batch_init(1, 0, 1);
+            auto sp_sparams = llama_sampler_chain_default_params();
+            llama_sampler * sp_smpl = llama_sampler_chain_init(sp_sparams);
+            llama_sampler_chain_add(sp_smpl, llama_sampler_init_dist(0));
+            for (int i = 0; i < 3; i++) {
+                llama_token t = llama_sampler_sample(sp_smpl, ctx_, -1);
+                batch_clear(dbatch);
+                batch_add(dbatch, t, n_warm + i, /*logits=*/true);
+                if (llama_decode(ctx_, dbatch) != 0) break;
+            }
+            llama_sampler_free(sp_smpl);
+            llama_batch_free(dbatch);
+            llama_synchronize(ctx_);
+        }
+
+        llama_memory_clear(llama_get_memory(ctx_), true);
+        llama_kv_cache_clear_layer_valid(ctx_);
+        llama_synchronize(ctx_);
+
+        auto sp_end = std::chrono::high_resolution_clock::now();
+        auto sp_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                         sp_end - sp_start)
+                         .count();
+        fprintf(stderr,
+                "[LLMEngine] Sparse warm-up complete (%lld ms, n_warm=%d, %s)\n",
+                (long long)sp_ms, n_warm, sp_ok ? "ok" : "partial");
+    }
+
     return true;
 }
 
@@ -254,14 +374,40 @@ void LLMEngine::clear_state() {
         return;
     }
 
-    // Clear KV cache for all sequences (data=true clears the actual data buffers)
-    llama_memory_clear(llama_get_memory(ctx_), true);
+    // (가) Full context re-init: destroy + recreate ctx to guarantee a pristine
+    // state (logits buffer, position counters, compute-graph cache, layer_valid
+    // masks — everything). llama_memory_clear + clear_layer_valid alone leave
+    // residue that pollutes subsequent sparse KV loads across flows.
+    auto reinit_start = std::chrono::high_resolution_clock::now();
+    if (ctx_) {
+        llama_free(ctx_);
+        ctx_ = nullptr;
+    }
+    ctx_ = llama_init_from_model(model_, ctx_params_);
+    if (!ctx_) {
+        fprintf(stderr, "[LLMEngine] FATAL: ctx re-init failed in clear_state\n");
+        n_past_ = 0;
+        return;
+    }
+    auto reinit_end = std::chrono::high_resolution_clock::now();
+    auto reinit_us = std::chrono::duration_cast<std::chrono::microseconds>(reinit_end - reinit_start).count();
 
-    // Clear per-layer validity masks (sparse KV cache extension)
-    llama_kv_cache_clear_layer_valid(ctx_);
+    // (나) Verify emptiness — if any of these show non-pristine state after a
+    // fresh ctx, we have a bigger llama.cpp problem.
+    llama_pos pos_after = llama_memory_seq_pos_max(llama_get_memory(ctx_), 0);
+    size_t state_sz_after = llama_state_get_size(ctx_);
+    bool layer_valid_after = llama_kv_cache_has_layer_valid(ctx_);
+
+    // Force GPU to settle before the next load races in
+    llama_synchronize(ctx_);
 
     // Reset internal position counter
     n_past_ = 0;
+
+    if (verbose_) {
+        fprintf(stderr, "[LLMEngine] clear_state: ctx reinit %.2f ms, pos_max=%d, state_size=%zu, layer_valid=%d\n",
+                reinit_us / 1000.0, (int)pos_after, state_sz_after, (int)layer_valid_after);
+    }
 }
 
 // --- Sparse KV cache I/O (per-layer pruned) ---
@@ -764,6 +910,10 @@ bool LLMEngine::load_sparse_kvcache_from_buffer(const std::vector<uint8_t> & dat
         llama_kv_cache_set_layer_valid(ctx_, l, valid_cells.data(), valid_cells.size(), n_union);
     }
 
+    // Force GPU upload of KV data + layer_valid masks to complete before any decode
+    // Prevents race where the next flow starts decoding while this upload is still in flight
+    llama_synchronize(ctx_);
+
     // Set n_past_ from union
     llama_pos last_pos = llama_memory_seq_pos_max(llama_get_memory(ctx_), 0);
     n_past_ = (last_pos >= 0) ? (last_pos + 1) : 0;
@@ -1128,6 +1278,10 @@ std::string LLMEngine::decode_streaming(const std::string & prompt, int n_predic
 
     if(verbose_) fprintf(stderr, "[LLMEngine] Starting streaming decode: n_predict=%d, max_tokens=%d, n_past=%d\n",
             n_predict, max_tokens, n_past);
+
+    // Force GPU to finish any prefill/KV-load work before entering generation loop
+    // Covers Metal JIT / CUDA queue stabilization and prevents cross-flow pipeline races
+    llama_synchronize(ctx_);
 
     for (int i = 0; i < max_tokens; i++) {
         // Sample next token from current context

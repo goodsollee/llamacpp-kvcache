@@ -1,0 +1,5 @@
+*.log
+checkpoints/
+datasets/
+results/
+__pycache__/

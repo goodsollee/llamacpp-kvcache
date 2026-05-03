@@ -49,8 +49,22 @@ public:
     std::string decode_streaming(const std::string & prompt, int n_predict,
                                  TokenCallback callback, uint32_t seed = 1234);
 
+    // Save sparse KV cache (per-layer pruned)
+    bool save_sparse_kvcache(const std::string & output_path,
+                             const std::vector<std::vector<uint32_t>> & per_layer_kept_positions);
+
+    // Load sparse KV cache from file
+    bool load_sparse_kvcache_from_file(const std::string & state_path);
+
+    // Load sparse KV cache from buffer
+    bool load_sparse_kvcache_from_buffer(const std::vector<uint8_t> & data);
+
     // Check if model is loaded
     bool is_loaded() const { return model_ != nullptr && ctx_ != nullptr; }
+
+    // Model info accessors
+    int32_t n_layers() const;
+    int32_t n_ctx_used() const { return (int32_t)n_past_; }
 
     // Clear KV cache and context state (for independent processing)
     void clear_state();
@@ -67,6 +81,7 @@ private:
 
     llama_model * model_;
     llama_context * ctx_;
+    llama_context_params ctx_params_;  // Saved for context recreation in clear_state
 
     size_t n_past_;  // Last processed token count
     bool verbose_;

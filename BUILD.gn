@@ -9,6 +9,7 @@ if (enable_llama_inference) {
     include_dirs = [
       "$llama_cpp_dir/include",
       "$llama_cpp_dir/ggml/include",
+      "$llama_cpp_dir/src",  # For internal headers (llama-kv-cache.h, etc.)
       "$llama_cpp_dir/vendor",  # For nlohmann/json.hpp used by utils.cpp
       ".",  # For local headers (LLMEngine.h, etc.)
     ]
@@ -47,7 +48,7 @@ if (enable_llama_inference) {
     # - allow-shlib-undefined: Allow undefined glibc symbols in shared libs (runtime resolved)
     # - unresolved-symbols: Additional flag for glibc version mismatch
     ldflags = [
-      "-Wl,-rpath,/home/juheon/webrtc/src/third_party/llamacpp-kvcache/llama.cpp/build_libcxx/bin",
+      "-Wl,-rpath,/home/gslee/workspace/webrtc/clean/src/third_party/llamacpp-kvcache/llama.cpp/build_libcxx/bin",
       "-Wl,--allow-shlib-undefined",
       "-Wl,--unresolved-symbols=ignore-in-shared-libs",
     ]
@@ -102,6 +103,30 @@ if (enable_llama_inference) {
 
     public_configs = [ ":llama_cpp_config" ]
     # Linker flags propagated via llm_engine's all_dependent_configs
+  }
+
+  # Sparse KV cache unit tests
+  executable("test_sparse_kv") {
+    sources = [ "test_sparse_kv.cpp" ]
+
+    deps = [ ":llm_engine" ]
+    configs -= _llama_remove_configs
+  }
+
+  # SQuAD evaluation with sparse KV cache
+  executable("eval_sparse_kv_squad") {
+    sources = [ "eval_sparse_kv_squad.cpp" ]
+
+    deps = [ ":llm_engine" ]
+    configs -= _llama_remove_configs
+  }
+
+  # Batch KV cache + SPRV dataset generator
+  executable("generate_dataset_kvcache") {
+    sources = [ "generate_dataset_kvcache.cpp" ]
+
+    deps = [ ":llm_engine" ]
+    configs -= _llama_remove_configs
   }
 
   # Print configuration info at GN time
