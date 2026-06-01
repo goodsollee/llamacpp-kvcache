@@ -129,6 +129,16 @@ if (enable_llama_inference) {
     configs -= _llama_remove_configs
   }
 
+  # C-ABI shim: lets a Python process (KVzip venv) drive LLMEngine via ctypes
+  # to prefill a context and write a KVzip-masked SPRV using the SAME C++ writer
+  # the WebRTC client consumes (no SPRV format drift).
+  shared_library("llmengine_c") {
+    sources = [ "llmengine_c_api.cc" ]
+
+    deps = [ ":llm_engine" ]
+    configs -= _llama_remove_configs
+  }
+
   # Print configuration info at GN time
   print("[GN] llama.cpp integration enabled")
   print("[GN] Using llama.cpp at: $llama_cpp_dir")
